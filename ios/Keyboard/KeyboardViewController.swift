@@ -247,23 +247,39 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         guard marksInHost else { if extensionContext != nil { dropHostMark() }; return }
         let wanted = isPinyin ? composition : ""
         guard wanted != hostMarked else { return }
-        let proxy = textDocumentProxy
         if wanted.isEmpty {
-            proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-            proxy.unmarkText()
+            applyHostEdits(HostMarkEdit.remove(hostMarked))
         } else {
             if hostMarked.isEmpty { clearInlineDraft() }
-            proxy.setMarkedText(wanted, selectedRange: NSRange(location: (wanted as NSString).length, length: 0))
+            applyHostEdits([.setMarked(wanted)])
         }
         hostMarked = wanted; hostMarkedAt = Date()
     }
-    /// Removes the marked spelling so committed text goes in its place.
+    /// Removes the marked spelling from the field.
     private func dropHostMark() {
         guard !hostMarked.isEmpty else { return }
-        let proxy = textDocumentProxy
-        proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-        proxy.unmarkText()
+        applyHostEdits(HostMarkEdit.remove(hostMarked))
         hostMarked = ""; hostMarkedAt = Date()
+    }
+    /// Puts text into the host field in place of whatever is marked there
+    /// (the pinyin spelling or the voice draft).
+    private func commitInHost(_ text: String) {
+        let spelling = hostMarked, draft = inlineDraft.shown
+        if !spelling.isEmpty { hostMarked = ""; hostMarkedAt = Date() }
+        _ = inlineDraft.clear()
+        applyHostEdits(HostMarkEdit.commit(text, replacing: spelling.isEmpty ? draft : spelling))
+    }
+    private func applyHostEdits(_ edits: [HostMarkEdit]) {
+        let proxy = textDocumentProxy
+        for edit in edits {
+            switch edit {
+            case .setMarked(let text):
+                proxy.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0))
+            case .unmark: proxy.unmarkText()
+            case .insert(let text): proxy.insertText(text)
+            case .deleteBackward(let count): for _ in 0..<count { proxy.deleteBackward() }
+            }
+        }
     }
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
@@ -1059,10 +1075,10 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         }
         guard let delivery = voiceDelivery.take(visible: true, documentID: documentID) else { return }
         let pairing = voicePairing
-        clearInlineDraft()
         commitComposition()
         let inserted = autoNewline.apply(to: delivery.text)
-        textDocumentProxy.insertText(inserted)
+        // Replaces the live draft, if it is still marked in the field.
+        commitInHost(inserted)
         scheduleSuggestions()
         voiceUndo.record(inserted, documentID: documentID)
         resetVoice("已上屏 · 不满意可点上方撤回")
@@ -1159,20 +1175,21 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     private func showInlineDraft() {
         guard draftPlacement == .inline, appeared, hotEditor == nil, composition.isEmpty else { return }
         let proxy = textDocumentProxy
-        applyInlineDraft(inlineDraft.update(draft: voiceDraft, documentID: proxy.documentIdentifier,
-                                            expectedDocument: voiceDelivery.documentID))
-    }
-    private func clearInlineDraft() { applyInlineDraft(inlineDraft.clear()) }
-    private func applyInlineDraft(_ action: InlineVoiceDraft.Action) {
-        let proxy = textDocumentProxy
-        switch action {
+        switch inlineDraft.update(draft: voiceDraft, documentID: proxy.documentIdentifier,
+                                  expectedDocument: voiceDelivery.documentID) {
         case .none: break
-        case .mark(let text):
-            proxy.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0))
-        case .clear:
-            proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-            proxy.unmarkText()
+        case .mark(let text): applyHostEdits([.setMarked(text)])
+        // The draft belongs to another field; never delete text in this one.
+        case .clear: proxy.unmarkText()
         }
+    }
+    private func clearInlineDraft() {
+        let shown = inlineDraft.shown
+        guard inlineDraft.clear() == .clear else { return }
+        // If the user tapped elsewhere in the field meanwhile, the host has
+        // already kept the draft as text; deleting would hit other text.
+        let inPlace = (textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(shown)
+        applyHostEdits(inPlace ? HostMarkEdit.remove(shown) : [.unmark])
     }
     @objc private func hintTapped() { toggleDraftPlacement() }
     private func toggleDraftPlacement() {
@@ -1720,10 +1737,10 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
 
     private func insertText(_ text: String) {
         guard !hotSaving else { return }
-        clearInlineDraft()
         clearVoiceUndo()
         scheduleSuggestions()
-        guard let editor = hotEditor else { dropHostMark(); textDocumentProxy.insertText(text); return }
+        guard let editor = hotEditor else { commitInHost(text); return }
+        clearInlineDraft()
         let length = (editor.text as NSString).length
         let selected = editor.selectedRange
         let location = min(selected.location, length)
