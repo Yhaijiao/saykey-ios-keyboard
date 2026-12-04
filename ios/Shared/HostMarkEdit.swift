@@ -25,6 +25,22 @@ enum HostMarkEdit: Equatable {
         return [.setMarked(text), .unmark]
     }
 
+    /// Turns `old` (plain text right before the cursor) into `new`, keeping
+    /// their common start and touching only what differs.
+    ///
+    /// The pinyin spelling is shown in the field as plain letters edited
+    /// this way, not as marked text: on iOS 27 some hosts apply unmarkText
+    /// after the next setMarkedText, so a picked word and the rest of the
+    /// spelling swapped places ("baojiahuhang" picked as 保, 驾, 护航 gave
+    /// "jiahuhanghuhang护航"). Insert and delete behave the same everywhere.
+    static func retype(from old: String, to new: String) -> [HostMarkEdit] {
+        let shared = zip(old, new).prefix(while: { $0 == $1 }).count
+        var edits: [HostMarkEdit] = []
+        if old.count > shared { edits.append(.deleteBackward(count: old.count - shared)) }
+        if new.count > shared { edits.append(.insert(String(new.dropFirst(shared)))) }
+        return edits
+    }
+
     /// Removes `marked` from the field without putting anything in its place.
     static func remove(_ marked: String) -> [HostMarkEdit] {
         guard !marked.isEmpty else { return [] }
