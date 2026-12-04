@@ -127,10 +127,11 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     /// that was before the cursor when the first one was picked.
     private var phraseParts: [(letters: String, text: String)] = []
     private var phraseBefore = ""
-    /// The pinyin being typed is shown in the host's field as marked text,
-    /// like the iPhone keyboard. This is what is marked there now.
-    private var hostMarked = ""
-    private var hostMarkedAt = Date.distantPast
+    /// The pinyin being typed is shown in the host's field, like the iPhone
+    /// keyboard, as plain letters before the cursor (see
+    /// `HostMarkEdit.retype` for why not marked text). This is what is there.
+    private var hostSpelling = ""
+    private var hostSpellingAt = Date.distantPast
     /// The text before the cursor when the current spelling began, before
     /// any of it was marked in the field.
     private var compositionBefore = ""
@@ -152,8 +153,8 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         clearInlineDraft()
         // Like the iPhone keyboard: letters still being spelled stay in the
         // field as they are.
-        if !hostMarked.isEmpty {
-            textDocumentProxy.unmarkText(); hostMarked = ""; composition = ""; updateCandidates()
+        if !hostSpelling.isEmpty {
+            hostSpelling = ""; composition = ""; updateCandidates()
         }
         voiceTimer?.invalidate(); voiceTimer = nil
         // A recording that has started keeps running while the panel is
@@ -231,43 +232,42 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         super.selectionDidChange(textInput)
         dropSpellingIfHostMoved()
     }
-    /// Tapping elsewhere in the field makes the host keep the marked letters
-    /// as plain text. The spelling then has to start over, or the next letter
-    /// would mark the whole spelling again at the new place.
+    /// Tapping elsewhere in the field leaves the spelled letters where they
+    /// were. The spelling then has to start over, or the next edit would
+    /// delete text at the new place.
     private func dropSpellingIfHostMoved() {
-        guard marksInHost, !hostMarked.isEmpty, Date().timeIntervalSince(hostMarkedAt) > 0.5,
-              !(textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(hostMarked) else { return }
-        // Harmless if the host already did it; keeps the letters otherwise.
-        textDocumentProxy.unmarkText()
-        hostMarked = ""; composition = ""; updateCandidates()
+        guard marksInHost, !hostSpelling.isEmpty, Date().timeIntervalSince(hostSpellingAt) > 0.5,
+              !(textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(hostSpelling) else { return }
+        hostSpelling = ""; composition = ""; updateCandidates()
     }
-    /// Shows the spelling being typed in the field, replacing what was marked.
+    /// Shows the spelling being typed in the field, replacing the old one.
     private func syncMarkedSpelling() {
-        // Opening the hotword editor mid-spelling: take the mark off the field.
-        guard marksInHost else { if extensionContext != nil { dropHostMark() }; return }
+        // Opening the hotword editor mid-spelling: take the letters out of the field.
+        guard marksInHost else { if extensionContext != nil { dropHostSpelling() }; return }
         let wanted = isPinyin ? composition : ""
-        guard wanted != hostMarked else { return }
-        if wanted.isEmpty {
-            applyHostEdits(HostMarkEdit.remove(hostMarked))
-        } else {
-            if hostMarked.isEmpty { clearInlineDraft() }
-            applyHostEdits([.setMarked(wanted)])
-        }
-        hostMarked = wanted; hostMarkedAt = Date()
+        guard wanted != hostSpelling else { return }
+        if hostSpelling.isEmpty { clearInlineDraft() }
+        applyHostEdits(HostMarkEdit.retype(from: hostSpelling, to: wanted))
+        hostSpelling = wanted; hostSpellingAt = Date()
     }
-    /// Removes the marked spelling from the field.
-    private func dropHostMark() {
-        guard !hostMarked.isEmpty else { return }
-        applyHostEdits(HostMarkEdit.remove(hostMarked))
-        hostMarked = ""; hostMarkedAt = Date()
+    /// Removes the spelled letters from the field.
+    private func dropHostSpelling() {
+        guard !hostSpelling.isEmpty else { return }
+        applyHostEdits(HostMarkEdit.retype(from: hostSpelling, to: ""))
+        hostSpelling = ""; hostSpellingAt = Date()
     }
-    /// Puts text into the host field in place of whatever is marked there
-    /// (the pinyin spelling or the voice draft).
+    /// Puts text into the host field in place of the spelled letters or the
+    /// marked voice draft.
     private func commitInHost(_ text: String) {
-        let spelling = hostMarked, draft = inlineDraft.shown
-        if !spelling.isEmpty { hostMarked = ""; hostMarkedAt = Date() }
+        let spelling = hostSpelling
+        if !spelling.isEmpty {
+            hostSpelling = ""; hostSpellingAt = Date()
+            applyHostEdits(HostMarkEdit.retype(from: spelling, to: text))
+            return
+        }
+        let draft = inlineDraft.shown
         _ = inlineDraft.clear()
-        applyHostEdits(HostMarkEdit.commit(text, replacing: spelling.isEmpty ? draft : spelling))
+        applyHostEdits(HostMarkEdit.commit(text, replacing: draft))
     }
     private func applyHostEdits(_ edits: [HostMarkEdit]) {
         let proxy = textDocumentProxy

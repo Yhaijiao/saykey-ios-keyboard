@@ -2,13 +2,30 @@ import Foundation
 
 /// A text field that keeps plain text and marked text apart, like a host app.
 /// `ignoresEmptyMark` models hosts where `setMarkedText("")` does nothing.
+/// `latesUnmark` models hosts that apply unmarkText only after the next
+/// edit (Jeremy's 保驾护航 -> "jiahuhanghuhang护航", 2026-12-04).
 struct FakeHost {
     var text = ""
     var marked = ""
     let ignoresEmptyMark: Bool
+    var latesUnmark = false
+    private var pendingUnmark = false
+
+    init(ignoresEmptyMark: Bool, latesUnmark: Bool = false) {
+        self.ignoresEmptyMark = ignoresEmptyMark; self.latesUnmark = latesUnmark
+    }
 
     mutating func apply(_ edits: [HostMarkEdit]) { edits.forEach { apply($0) } }
     mutating func apply(_ edit: HostMarkEdit) {
+        if latesUnmark {
+            if edit == .unmark { pendingUnmark = true; return }
+            applyNow(edit)
+            if pendingUnmark { pendingUnmark = false; applyNow(.unmark) }
+        } else { applyNow(edit) }
+    }
+    /// The host finishes whatever it still had queued.
+    mutating func settle() { if pendingUnmark { pendingUnmark = false; applyNow(.unmark) } }
+    private mutating func applyNow(_ edit: HostMarkEdit) {
         switch edit {
         case .setMarked(let value):
             if value.isEmpty && ignoresEmptyMark { return }
@@ -32,23 +49,58 @@ struct MarkedTextSmoke {
         if !condition() { fatalError("Marked text check failed at line \(line): \(message)") }
     }
 
-    /// Types `letters` as a marked spelling after `before`, then picks each
-    /// (consumed letters, text) in turn, as the keyboard does.
+    /// Types `letters` as a spelling after `before`, then picks each
+    /// (consumed letters, text) in turn, as the keyboard does: the spelling
+    /// is plain letters in the field, retyped as it changes.
     static func type(_ before: String, _ letters: String, picks: [(Int, String)], host: inout FakeHost) {
         host.apply(HostMarkEdit.commit(before, replacing: ""))
-        var spelling = "", marked = ""
+        var spelling = "", shown = ""
         for letter in letters {
             spelling.append(letter)
-            host.apply(.setMarked(spelling)); marked = spelling
+            host.apply(HostMarkEdit.retype(from: shown, to: spelling)); shown = spelling
         }
+        for (consumed, text) in picks {
+            host.apply(HostMarkEdit.retype(from: shown, to: text)); shown = ""
+            spelling = String(spelling.dropFirst(consumed))
+            if !spelling.isEmpty { host.apply(HostMarkEdit.retype(from: shown, to: spelling)); shown = spelling }
+        }
+        host.settle()
+    }
+
+    /// The v0.4.40 way: the spelling marked, a pick committed as marked text.
+    static func typeMarked(_ letters: String, picks: [(Int, String)], host: inout FakeHost) {
+        var spelling = "", marked = ""
+        for letter in letters { spelling.append(letter); host.apply(.setMarked(spelling)); marked = spelling }
         for (consumed, text) in picks {
             host.apply(HostMarkEdit.commit(text, replacing: marked)); marked = ""
             spelling = String(spelling.dropFirst(consumed))
             if !spelling.isEmpty { host.apply(.setMarked(spelling)); marked = spelling }
         }
+        host.settle()
     }
 
     static func main() {
+        // The host Jeremy hit on 2026-12-04 reproduces his screenshot with
+        // marked spelling, and gives the right text with plain letters.
+        var late = FakeHost(ignoresEmptyMark: false, latesUnmark: true)
+        typeMarked("baojiahuhang", picks: [(3, "保"), (3, "驾"), (6, "护航")], host: &late)
+        check(late.shown == "jiahuhanghuhang护航", "model reproduces the bug: \(late.shown)")
+        for ignores in [false, true] {
+            late = FakeHost(ignoresEmptyMark: ignores, latesUnmark: true)
+            type("给这两个因素", "baojiahuhang", picks: [(3, "保"), (3, "驾"), (6, "护航")], host: &late)
+            check(late.shown == "给这两个因素保驾护航" && late.marked.isEmpty, late.shown)
+            late = FakeHost(ignoresEmptyMark: ignores, latesUnmark: true)
+            type("", "xianshangping", picks: [(4, "先"), (5, "上"), (4, "屏")], host: &late)
+            check(late.shown == "先上屏", late.shown)
+        }
+
+        // Retyping touches only what changed.
+        check(HostMarkEdit.retype(from: "xian", to: "xia") == [.deleteBackward(count: 1)], "backspace")
+        check(HostMarkEdit.retype(from: "xia", to: "xian") == [.insert("n")], "one letter")
+        check(HostMarkEdit.retype(from: "nihao", to: "你好") == [.deleteBackward(count: 5), .insert("你好")], "pick")
+        check(HostMarkEdit.retype(from: "nihao", to: "nihao") == [], "keep letters (Return)")
+        check(HostMarkEdit.retype(from: "", to: "") == [], "nothing")
+
         for ignores in [false, true] {
             // Jeremy's examples (2026-11-30): picking the first syllable used to
             // leave the remaining spelling behind as letters.
@@ -72,7 +124,7 @@ struct MarkedTextSmoke {
             // Deleting the last letter of a spelling removes it, nothing else.
             host = FakeHost(ignoresEmptyMark: ignores)
             type("你好", "x", picks: [], host: &host)
-            host.apply(HostMarkEdit.remove("x"))
+            host.apply(HostMarkEdit.retype(from: "x", to: ""))
             check(host.shown == "你好" && host.marked.isEmpty, host.shown)
 
             // A voice draft replaced by the final result.
