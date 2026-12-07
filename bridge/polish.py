@@ -80,6 +80,28 @@ PARAGRAPH_MIN_CHARS = 150
 PARAGRAPH_SEC_PER_CHAR = 0.03
 PARAGRAPH_MAX_TIMEOUT = 20.0
 
+# Asked for from the keyboard's SayKey key: fix grammar and make English
+# read naturally, for example a post on X written by a non-native speaker.
+ENGLISH_PROMPT = (
+    'You are an English editor. The user is a non-native speaker writing short '
+    'social media posts. Fix grammar, spelling and word choice, and make the text '
+    'sound natural and idiomatic to a native speaker, while keeping the meaning, '
+    'tone, length and any @mentions, #hashtags, URLs, emoji, numbers and line breaks. '
+    'Do not add new ideas, quotes, hashtags or explanations. '
+    'If the text is already correct and natural, return it unchanged. '
+    'Output only the edited text.'
+)
+ENGLISH_MAX_CHARS = 2000
+# A 4B model on the home GPU needs a few seconds for a tweet.
+ENGLISH_MIN_TIMEOUT = 15.0
+ENGLISH_SEC_PER_CHAR = 0.03
+ENGLISH_MAX_TIMEOUT = 40.0
+
+
+class PolishUnavailable(Exception):
+    """The English editor could not run; the message is shown on the phone."""
+
+
 _THINK_RE = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
 _TOKEN_RE = re.compile(r'[+\-]?\d+(?:\.\d+)*|[A-Za-z][A-Za-z0-9._+-]*')
 
@@ -296,6 +318,44 @@ class Polisher:
                 f'{cfg.slow_sec_per_char:.3f}s/char (check GPU VRAM / keep_alive={cfg.keep_alive})'
             )
         return candidate if accepted else text
+
+    def polish_english(self, text):
+        """Grammar check and rewrite of English the user selected. Unlike
+        speech polish it changes words, so there is no token check; it raises
+        PolishUnavailable instead of silently returning the original."""
+        if not text or not text.strip():
+            return text
+        with self.lock:
+            self._reload()
+            cfg = self.config
+        if not cfg.enabled or not cfg.endpoint:
+            raise PolishUnavailable('电脑上的大模型润色已关闭（llm-polish.txt）。')
+        timeout = min(ENGLISH_MAX_TIMEOUT, max(ENGLISH_MIN_TIMEOUT, cfg.timeout, len(text) * ENGLISH_SEC_PER_CHAR))
+        payload = {
+            'model': cfg.model,
+            'system': ENGLISH_PROMPT,
+            'prompt': text,
+            'stream': False,
+            'keep_alive': cfg.keep_alive,
+            'think': cfg.think,
+            'options': {'temperature': 0.2},
+        }
+        started = self.clock()
+        try:
+            reply = self.transport(cfg.endpoint + '/api/generate', payload, timeout)
+        except (URLError, TimeoutError, OSError, ValueError, KeyError):
+            self._log(f'[polish-en] failed after {self.clock() - started:.2f}s')
+            raise PolishUnavailable('电脑上的 Ollama 没有响应，请确认它已启动。')
+        candidate = _clean_response(str(reply.get('response', '')))
+        # Keep the user's leading/trailing spacing so the text around it is untouched.
+        stripped = text.strip()
+        ok = bool(candidate) and len(candidate) <= max(len(stripped) * 2 + 40, 80)
+        self._log(f'[polish-en] chars={len(text)} elapsed={self.clock() - started:.3f}s status={"ok" if ok else "rejected"}')
+        if not ok:
+            raise PolishUnavailable('润色结果异常，原文未改动。')
+        lead = text[:len(text) - len(text.lstrip())]
+        trail = text[len(text.rstrip()):]
+        return lead + candidate + trail
 
     def status(self):
         with self.lock:

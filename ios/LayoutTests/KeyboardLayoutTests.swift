@@ -43,11 +43,12 @@ final class KeyboardLayoutTests: XCTestCase {
         let pager = views.first { $0.accessibilityIdentifier == "keyboard-pages" } as! UIScrollView
         XCTAssertEqual(pager.contentSize.width, pager.bounds.width * 3, accuracy: 1)
         XCTAssertEqual(pager.contentOffset.x, pager.bounds.width, accuracy: 1, "The current page is always the center one")
-        let selector = views.first { $0.accessibilityIdentifier == "keyboard-mode-selector" } as! UISegmentedControl
-        XCTAssertEqual(selector.numberOfSegments, 2, "Letters and voice")
-        XCTAssertEqual(selector.selectedSegmentIndex, 0, "The keyboard opens on the letter page")
+        XCTAssertFalse(pager.isScrollEnabled, "Pages change only with the mode button")
+        let selector = views.first { $0.accessibilityIdentifier == "keyboard-mode-selector" } as! UIButton
+        XCTAssertEqual(selector.accessibilityLabel, "切换到语音输入", "The keyboard opens on the letter page")
         XCTAssertEqual(visibleButton("keyboard-space", in: root).configuration?.title, "拼", "The letter page opens in pinyin")
-        for identifier in ["keyboard-header-mic", "keyboard-header-newline", "keyboard-hide", "keyboard-mode-selector"] {
+        for identifier in ["keyboard-header-mic", "keyboard-header-newline", "keyboard-hide", "keyboard-mode-selector",
+                           "keyboard-passwords", "keyboard-brand"] {
             let control = views.first { $0.accessibilityIdentifier == identifier }!
             let frame = control.convert(control.bounds, to: root)
             XCTAssertFalse(control.isHidden, identifier)

@@ -77,7 +77,7 @@ final class KeyboardSmokeTests: XCTestCase {
         XCTAssertTrue((editor.value as? String ?? "").hasSuffix("\n"))
         let voiceReturnBottom = app.buttons["keyboard-return"].frame.maxY
 
-        let selector = app.segmentedControls["keyboard-mode-selector"]
+        let selector = app.buttons["keyboard-mode-selector"]
         let englishTop = app.buttons["key-q"].frame.minY
         for letter in "hello" { app.buttons["key-" + String(letter)].tap() }
         XCTAssertTrue((editor.value as? String ?? "").hasSuffix("hello"))
@@ -98,14 +98,18 @@ final class KeyboardSmokeTests: XCTestCase {
         XCTAssertTrue((editor.value as? String ?? "").hasSuffix("hello all Hi"))
         attach(app, name: "English keyboard")
 
+        // Swiping no longer changes pages; only the mode button does.
         app.scrollViews["keyboard-pages"].swipeLeft()
+        XCTAssertTrue(app.buttons["key-q"].exists, "A swipe stays on the letter page")
+        selector.tap()
         XCTAssertTrue(testButton.waitForExistence(timeout: 5), "Voice is the second page")
         XCTAssertGreaterThanOrEqual(testButton.frame.minY, pageBounds.minY)
         XCTAssertLessThanOrEqual(testButton.frame.maxY, pageBounds.maxY)
         XCTAssertEqual(app.buttons["keyboard-return"].frame.maxY, voiceReturnBottom, accuracy: 1)
 
-        // With two pages, the next swipe is back on the letters.
-        app.scrollViews["keyboard-pages"].swipeLeft()
+        // The same button, now a keyboard icon, goes back to the letters.
+        waitForMode(1, in: selector)
+        selector.tap()
         waitForMode(0, in: selector)
         XCTAssertTrue(app.buttons["key-q"].waitForExistence(timeout: 5))
         switchLanguage(to: "中文拼音", in: app)
@@ -157,12 +161,11 @@ final class KeyboardSmokeTests: XCTestCase {
         app.buttons["keyboard-return"].tap()
         XCTAssertTrue((editor.value as? String ?? "").hasSuffix("我们现在ok"))
         attach(app, name: "Chinese pinyin keyboard")
-        app.scrollViews["keyboard-pages"].swipeRight()
+        selector.tap()
         waitForMode(1, in: selector)
         XCTAssertTrue(testButton.waitForExistence(timeout: 5))
         attach(app, name: "Voice test keyboard")
-        // Direct mode selection uses the same sliding transition.
-        selector.buttons.element(boundBy: 0).tap()
+        selector.tap()
         waitForMode(0, in: selector)
         XCTAssertTrue(app.buttons["key-h"].waitForExistence(timeout: 5))
         switchLanguage(to: "英文", in: app)
@@ -188,8 +191,10 @@ final class KeyboardSmokeTests: XCTestCase {
     }
 
     private func waitForMode(_ index: Int, in selector: XCUIElement) {
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == true"),
-                                                    object: selector.buttons.element(boundBy: index))
+        // The button names the page it switches to.
+        let label = index == 0 ? "切换到语音输入" : "切换到键盘"
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label),
+                                                    object: selector)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
     }
     /// Taps 中/英 and waits for the rebuilt page to report the language.

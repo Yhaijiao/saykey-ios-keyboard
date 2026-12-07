@@ -51,6 +51,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(data['text'], '测试：CapsWriter')
         self.assertEqual(data['mode'], 'demo-exact-aliases')
 
+    def test_english_polish_needs_text_and_polisher(self):
+        self.assertEqual(self.request('/v1/text/polish-en', {'text': '  '})[0], 400)
+        self.assertEqual(self.request('/v1/text/polish-en', {'text': 'a' * 2001})[0], 400)
+        code, data, _ = self.request('/v1/text/polish-en', {'text': 'he go to school'})
+        self.assertEqual(code, 503)
+        self.assertIn('error', data)
+
     def test_browser_origin_denied(self):
         self.assertEqual(self.request('/v1/status', extra={'Origin': 'https://example.com'})[0], 403)
 

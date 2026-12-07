@@ -9,6 +9,8 @@ struct FakeHost {
     var marked = ""
     let ignoresEmptyMark: Bool
     var latesUnmark = false
+    /// One backspace removes the whole marked text, as some hosts do.
+    var deleteClearsMark = false
     private var pendingUnmark = false
 
     init(ignoresEmptyMark: Bool, latesUnmark: Bool = false) {
@@ -34,7 +36,8 @@ struct FakeHost {
         case .insert(let value): text += marked + value; marked = ""
         case .deleteBackward(let count):
             for _ in 0..<count {
-                if !marked.isEmpty { marked.removeLast() } else if !text.isEmpty { text.removeLast() }
+                if !marked.isEmpty && deleteClearsMark { marked = "" }
+                else if !marked.isEmpty { marked.removeLast() } else if !text.isEmpty { text.removeLast() }
             }
         }
     }
@@ -149,6 +152,37 @@ struct MarkedTextSmoke {
             host.apply(HostMarkEdit.remove("草稿"))
             check(host.shown == "前文", host.shown)
         }
+        // Jeremy 2026-12-07: auto-newline on, second sentence ate the end of
+        // the first. The old commit unmarked, deleted the draft by count,
+        // then inserted; on a host with a late unmark where one backspace
+        // clears the mark, the extra deletes hit the first sentence.
+        let first = "关于刚刚出现的问题，我在这里看能不能复现。\u{2028}"
+        var bad = FakeHost(ignoresEmptyMark: false, latesUnmark: true)
+        bad.deleteClearsMark = true
+        bad.apply(HostMarkEdit.commit(first, replacing: ""))
+        bad.apply(.setMarked("另外刚才的安装"))
+        bad.apply([.unmark, .deleteBackward(count: 7), .insert("另外，刚才的安装问题已经好了。\u{2028}")])
+        bad.settle()
+        check(!bad.shown.hasPrefix(first), "model reproduces the overwrite: \(bad.shown)")
+        for late in [false, true] {
+            for clears in [false, true] {
+                for separator in ["\u{2028}", "\n", ""] {
+                    var host = FakeHost(ignoresEmptyMark: true, latesUnmark: late)
+                    host.deleteClearsMark = clears
+                    let one = "第一句话说完了。" + separator, two = "第二句话也说完了。" + separator
+                    host.apply(HostMarkEdit.commit(one, replacing: ""))
+                    host.apply(.setMarked("第二句"))
+                    host.apply(.setMarked("第二句话也说"))
+                    let edits = HostMarkEdit.commit(two, replacing: "第二句话也说")
+                    check(!edits.contains(where: { if case .deleteBackward = $0 { return true }; return false }),
+                          "final result never deletes by count")
+                    host.apply(edits); host.settle()
+                    check(host.shown == one + two && host.marked.isEmpty, "late=\(late) clears=\(clears): \(host.shown)")
+                }
+            }
+        }
+        check(HostMarkEdit.commit("a\nb\n", replacing: "x") == [.setMarked("a"), .unmark, .insert("\nb\n")], "split at first break")
+        check(HostMarkEdit.commit("\nb", replacing: "x") == [.unmark, .deleteBackward(count: 1), .insert("\nb")], "leading break")
         check(HostMarkEdit.commit("", replacing: "") == [], "nothing to do")
         check(HostMarkEdit.remove("") == [], "nothing to remove")
         print("Marked text smoke passed \(count) checks")
