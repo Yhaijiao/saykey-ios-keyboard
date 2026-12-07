@@ -87,6 +87,9 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     private var draftPlacement = VoiceDraftPlacement.load()
     /// The draft currently placed in the text field as marked text.
     private var inlineDraft = InlineVoiceDraft()
+    /// Set when the cursor moved away from the draft during a recording;
+    /// the rest of that recording shows its draft only in the hint line.
+    private var inlineDraftSuspended = false
     private var voiceTimer: Timer?
     private var voiceBusy = false
     private var voicePolling = false
@@ -268,9 +271,12 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             applyHostEdits(HostMarkEdit.retype(from: spelling, to: text))
             return
         }
-        let draft = inlineDraft.shown
-        _ = inlineDraft.clear()
-        applyHostEdits(HostMarkEdit.commit(text, replacing: draft))
+        // The live draft is plain text; the result replaces it in place,
+        // touching only what differs.
+        let draft = inlineDraft.take()
+        if InlineVoiceDraft.isInPlace(draft, before: textDocumentProxy.documentContextBeforeInput) {
+            applyHostEdits(HostMarkEdit.retype(from: draft, to: text))
+        } else if !text.isEmpty { applyHostEdits([.insert(text)]) }
     }
     private func applyHostEdits(_ edits: [HostMarkEdit]) {
         let proxy = textDocumentProxy
@@ -1115,7 +1121,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         BridgeClient.call(pairing: pairing, path: "/v1/voice/consume", value: ["id": delivery.id]) { _ in }
     }
     private func updateVoice() {
-        let showDraft = draftPlacement == .hint && !voiceDraft.isEmpty
+        let showDraft = (draftPlacement == .hint || inlineDraftSuspended) && !voiceDraft.isEmpty
             && ["recording", "stopping", "processing"].contains(voiceState)
         voiceHint?.text = showDraft ? voiceDraft : voiceMessage
         // A draft keeps its newest words in view; status messages keep their start.
@@ -1150,7 +1156,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         let active = voiceID != nil || voiceBusy || voiceState != "idle" || polishRequest != nil
         let fresh = Date().timeIntervalSince(voiceMessageAt) < 5
         let showStatus = mode != .voice && hotEditor == nil && (active || fresh)
-        let showDraft = showStatus && draftPlacement == .hint && !voiceDraft.isEmpty
+        let showDraft = showStatus && (draftPlacement == .hint || inlineDraftSuspended) && !voiceDraft.isEmpty
             && ["recording", "stopping", "processing"].contains(voiceState)
         if let brand = brandLabel {
             brand.text = showStatus ? (showDraft ? voiceDraft : voiceMessage) : "◖ SayKey"
@@ -1257,26 +1263,31 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             self.updateVoice()
         }
     }
-    /// Put the newest draft into the text field as marked text: underlined,
-    /// cursor after it, and replaced as a whole by the next draft or the result.
+    /// Put the newest draft into the text field as plain text, cursor after
+    /// it, retyped as it changes and replaced by the result.
     private func showInlineDraft() {
-        guard draftPlacement == .inline, appeared, hotEditor == nil, composition.isEmpty else { return }
+        guard draftPlacement == .inline, !inlineDraftSuspended, appeared, hotEditor == nil, composition.isEmpty else { return }
         let proxy = textDocumentProxy
         switch inlineDraft.update(draft: voiceDraft, documentID: proxy.documentIdentifier,
                                   expectedDocument: voiceDelivery.documentID) {
         case .none: break
-        case .mark(let text): applyHostEdits([.setMarked(text)])
+        case .retype(let old, let text):
+            // If the user moved the cursor meanwhile, leave the old draft be
+            // and stop typing drafts for this recording.
+            guard old.isEmpty || InlineVoiceDraft.isInPlace(old, before: proxy.documentContextBeforeInput) else {
+                _ = inlineDraft.forget(); inlineDraftSuspended = true; return
+            }
+            applyHostEdits(HostMarkEdit.retype(from: old, to: text))
         // The draft belongs to another field; never delete text in this one.
-        case .clear: proxy.unmarkText()
+        case .forget: break
         }
     }
     private func clearInlineDraft() {
-        let shown = inlineDraft.shown
-        guard inlineDraft.clear() == .clear else { return }
-        // If the user tapped elsewhere in the field meanwhile, the host has
-        // already kept the draft as text; deleting would hit other text.
-        let inPlace = (textDocumentProxy.documentContextBeforeInput ?? "").hasSuffix(shown)
-        applyHostEdits(inPlace ? HostMarkEdit.remove(shown) : [.unmark])
+        let shown = inlineDraft.take()
+        // If the user tapped elsewhere in the field meanwhile, deleting would
+        // hit other text; the draft then stays as typed.
+        guard InlineVoiceDraft.isInPlace(shown, before: textDocumentProxy.documentContextBeforeInput) else { return }
+        applyHostEdits([.deleteBackward(count: shown.count)])
     }
     @objc private func hintTapped() { toggleDraftPlacement() }
     private func toggleDraftPlacement() {
@@ -1288,7 +1299,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         voiceTimer?.invalidate(); voiceTimer = nil
         UserDefaults.standard.removeObject(forKey: Self.activeJobKey)
         voiceID = nil; voicePairing = nil; voiceDelivery.reset(); voiceState = "idle"; voiceBusy = false
-        voiceDraft = ""; clearInlineDraft()
+        voiceDraft = ""; clearInlineDraft(); inlineDraftSuspended = false
         voiceRevision = UUID(); voicePolling = false; voiceFailureSince = nil
         voiceMessage = message; updateVoice()
         refreshVoiceReadiness()
