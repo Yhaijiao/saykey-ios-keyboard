@@ -181,6 +181,27 @@ struct MarkedTextSmoke {
                 }
             }
         }
+        // v0.4.44: the live voice draft is plain text, retyped as it grows,
+        // and the result (with its line break) replaces it the same way. Four
+        // sentences stay in order on every host model.
+        for late in [false, true] {
+            for clears in [false, true] {
+                var host = FakeHost(ignoresEmptyMark: true, latesUnmark: late)
+                host.deleteClearsMark = clears
+                var expected = ""
+                for n in 1...4 {
+                    var shown = ""
+                    for draft in ["第\(n)", "第\(n)句话", "第\(n)句画说完"] {
+                        host.apply(HostMarkEdit.retype(from: shown, to: draft)); shown = draft
+                    }
+                    let result = "第\(n)句话说完了。\u{2028}"
+                    host.apply(HostMarkEdit.retype(from: shown, to: result))
+                    expected += result
+                }
+                host.settle()
+                check(host.shown == expected && host.marked.isEmpty, "order kept: \(host.shown)")
+            }
+        }
         check(HostMarkEdit.commit("a\nb\n", replacing: "x") == [.setMarked("a"), .unmark, .insert("\nb\n")], "split at first break")
         check(HostMarkEdit.commit("\nb", replacing: "x") == [.unmark, .deleteBackward(count: 1), .insert("\nb")], "leading break")
         check(HostMarkEdit.commit("", replacing: "") == [], "nothing to do")

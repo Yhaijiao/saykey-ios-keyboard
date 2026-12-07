@@ -19,16 +19,23 @@ enum VoiceDraftPlacement: String {
     }
 }
 
-/// Tracks the draft currently placed in the host as marked text, so it is
-/// always cleared before anything else touches the text field and is never
-/// left behind in a different document.
+/// Tracks the draft currently placed in the host as plain text, so it is
+/// always taken out before anything else touches the text field and is never
+/// edited in a different document.
+///
+/// It used to be marked text. With auto-newline on, the final result was
+/// committed as marked text followed by the line break, and some iOS 27
+/// hosts left the cursor before the committed sentence: the break showed up
+/// in front of the next sentence and later sentences landed in front of
+/// earlier ones (Jeremy, 2026-12-07: four sentences came out 4321 / 4231).
+/// Plain insert and delete behave the same in every host, as for pinyin.
 struct InlineVoiceDraft {
     enum Action: Equatable {
         case none
-        /// Replace the marked text with this draft (cursor at its end).
-        case mark(String)
-        /// Remove the marked text without inserting anything.
-        case clear
+        /// Turn the draft text before the cursor from one string into another.
+        case retype(from: String, to: String)
+        /// The draft is in another field; stop tracking it, edit nothing.
+        case forget
     }
 
     private(set) var shown = ""
@@ -36,20 +43,44 @@ struct InlineVoiceDraft {
 
     var isShown: Bool { !shown.isEmpty }
 
+    /// The draft as typed into the field: one line, so no line break ever
+    /// reaches a chat app that sends on Return.
+    static func displayed(_ draft: String) -> String {
+        String(draft.map { $0.isNewline ? " " : $0 })
+    }
+
     /// A new draft arrived. `expectedDocument` is the document the recording
     /// started in; a draft never goes into any other one.
     mutating func update(draft: String, documentID current: UUID, expectedDocument: UUID?) -> Action {
-        guard let expected = expectedDocument, expected == current else { return clear() }
-        if let documentID, documentID != current { return clear() }
-        guard !draft.isEmpty, draft != shown else { return .none }
-        shown = draft; documentID = current
-        return .mark(draft)
+        guard let expected = expectedDocument, expected == current else { return forget() }
+        if let documentID, documentID != current { return forget() }
+        let text = Self.displayed(draft)
+        guard !text.isEmpty, text != shown else { return .none }
+        let old = shown
+        shown = text; documentID = current
+        return .retype(from: old, to: text)
     }
 
-    /// Before the final text, a key press, a cancel or leaving the keyboard.
-    mutating func clear() -> Action {
-        guard isShown else { documentID = nil; return .none }
+    /// Stops tracking the draft without editing the field.
+    mutating func forget() -> Action {
+        let had = isShown
         shown = ""; documentID = nil
-        return .clear
+        return had ? .forget : .none
+    }
+
+    /// Takes the draft over for a final result, a key press, a cancel or
+    /// leaving the keyboard. Returns what was shown; the caller removes or
+    /// replaces it only if it is still right before the cursor.
+    mutating func take() -> String {
+        let old = shown
+        shown = ""; documentID = nil
+        return old
+    }
+
+    /// Whether `draft` is still the text right before the cursor. Hosts may
+    /// report only a window of text, so a long draft is matched by its tail.
+    static func isInPlace(_ draft: String, before: String?) -> Bool {
+        guard !draft.isEmpty, let before, !before.isEmpty else { return false }
+        return before.count >= draft.count ? before.hasSuffix(draft) : draft.hasSuffix(before)
     }
 }
