@@ -54,11 +54,15 @@ enum AutoNewlineMode: String, CaseIterable {
 struct VoiceUndoRecord {
     private(set) var text: String?
     private(set) var documentID: UUID?
+    /// Text the insert replaced (the original English before a polish),
+    /// put back after the insert is removed.
+    private(set) var replaced: String?
 
-    mutating func record(_ inserted: String, documentID: UUID) {
+    mutating func record(_ inserted: String, documentID: UUID, replacing original: String? = nil) {
         text = inserted.isEmpty ? nil : inserted; self.documentID = documentID
+        replaced = original?.isEmpty == false ? original : nil
     }
-    mutating func clear() { text = nil; documentID = nil }
+    mutating func clear() { text = nil; documentID = nil; replaced = nil }
     var isAvailable: Bool { text != nil }
 
     /// Number of backward deletes needed, or nil if undo is no longer safe:

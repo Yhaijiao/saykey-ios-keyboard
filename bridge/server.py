@@ -16,7 +16,7 @@ from urllib.parse import urlsplit, parse_qs
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cleanup import Cleaner, FILE_NAME as CLEANUP_FILE
-from polish import Polisher, FILE_NAME as POLISH_FILE
+from polish import Polisher, PolishUnavailable, ENGLISH_MAX_CHARS, FILE_NAME as POLISH_FILE
 from engine import DemoEngine, DesktopEngine
 from voice import VoiceRelay, DesktopASR, VoiceError, MAX_AUDIO, MAX_AUDIO_S16, MAX_CHUNK_S16
 from hotwords import HotwordStore, HotwordError, MAX_HOT_BYTES
@@ -87,7 +87,8 @@ def make_handler(engine, token, voice=None, hotwords=None):
                            '/v1/voice/finish')
             is_voice = self.path in voice_paths and voice is not None
             is_hotwords = self.path == '/v1/hotwords/save' and hotwords is not None
-            if self.path != '/v1/correct' and not is_voice and not is_hotwords:
+            is_english = self.path == '/v1/text/polish-en'
+            if self.path != '/v1/correct' and not is_voice and not is_hotwords and not is_english:
                 self.reply(404, {'error': 'Not found'}); return
             if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
                 self.reply(415, {'error': 'JSON required'}); return
@@ -111,6 +112,8 @@ def make_handler(engine, token, voice=None, hotwords=None):
                     return
                 if is_voice:
                     self.handle_voice(value); return
+                if is_english:
+                    self.handle_english(value); return
                 text = value.get('text') if isinstance(value, dict) else None
                 if not isinstance(text, str) or len(text) > MAX_TEXT:
                     raise ValueError('Text must contain at most 2000 characters')
@@ -118,6 +121,17 @@ def make_handler(engine, token, voice=None, hotwords=None):
                 self.reply(400, {'error': 'Invalid JSON or text'}); return
             try: self.reply(200, asdict(engine.correct(text)))
             except Exception: self.reply(503, {'error': 'Desktop correction unavailable; check local console'})
+
+        def handle_english(self, value):
+            text = value.get('text')
+            if not isinstance(text, str) or not text.strip() or len(text) > ENGLISH_MAX_CHARS:
+                self.reply(400, {'error': '请选中 1 到 2000 个字符的英文。'}); return
+            polisher = getattr(engine, 'polisher', None)
+            if polisher is None:
+                self.reply(503, {'error': '电脑上的大模型润色没有启用。'}); return
+            try: self.reply(200, {'text': polisher.polish_english(text)})
+            except PolishUnavailable as error: self.reply(503, {'error': str(error)})
+            except Exception: self.reply(503, {'error': '英文润色暂不可用，请看电脑上的桥接窗口。'})
 
         def handle_voice_binary(self, query):
             """Raw int16 upload. The job is marked as receiving before the body

@@ -26,7 +26,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     private let content = UIStackView()
     private let pager = KeyboardPagingScrollView()
     private let pageStrip = UIStackView()
-    private weak var modeSelector: UISegmentedControl?
+    private weak var modeButton: UIButton?
     /// Second row while pinyin is being typed: spelling, candidates, expand.
     private weak var pinyinLine: UIStackView?
     private var pageWidth: CGFloat = 0
@@ -77,7 +77,10 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     private var voiceMessageAt = Date.distantPast
     private var statusClearStamp: Date?
     private weak var brandLabel: UILabel?
+    /// The English polish request in flight, started from the SayKey key.
+    private var polishRequest: UUID?
     private weak var headerMic: UIButton?
+    private weak var passwordKey: UIButton?
     /// Live draft from the service's streaming model while recording. Shown in
     /// the hint line only; the accurate final text is what gets inserted.
     private var voiceDraft = ""
@@ -322,13 +325,22 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         if pager.contentOffset.y != 0 { pager.contentOffset.y = 0 }
     }
     private func changeMode(_ next: Mode) {
-        guard !hotSaving else { modeSelector?.selectedSegmentIndex = mode.rawValue; return }
-        if hotEditor != nil && next == .voice { modeSelector?.selectedSegmentIndex = mode.rawValue; return }
+        guard !hotSaving else { updateModeButton(); return }
+        if hotEditor != nil && next == .voice { updateModeButton(); return }
         guard next != mode, !changingPage, !pager.isDragging, !pager.isDecelerating else {
-            modeSelector?.selectedSegmentIndex = mode.rawValue; return
+            updateModeButton(); return
         }
         stopDeleting()
         animatePage(next == .voice ? 2 : 0)
+    }
+    /// The page button shows where it goes, never where you are.
+    private func updateModeButton() {
+        guard let button = modeButton else { return }
+        let toVoice = mode != .voice
+        button.configuration?.image = UIImage(systemName: toVoice ? "waveform" : "keyboard")
+        button.accessibilityLabel = toVoice ? "切换到语音输入" : "切换到键盘"
+        // The hotword editor has no voice page.
+        button.isEnabled = !hotSaving && !(toVoice && hotEditor != nil)
     }
     private func animatePage(_ index: Int) {
         guard pageWidth > 0 else { return }
@@ -352,7 +364,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         guard !centeringPages, pageWidth > 0 else { return }
         changingPage = false
         let index = max(0, min(2, Int((pager.contentOffset.x / pageWidth).rounded())))
-        guard index != 1 else { modeSelector?.selectedSegmentIndex = mode.rawValue; return }
+        guard index != 1 else { updateModeButton(); return }
         let next = pageMode(offset: 1)
         guard next != mode else { layoutPages(center: true); return }
         if isPinyin { commitComposition() }
@@ -406,7 +418,9 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         if content.arrangedSubviews.isEmpty { buildChrome() }
         centeringPages = true
         for item in pageStrip.arrangedSubviews { pageStrip.removeArrangedSubview(item); item.removeFromSuperview() }
-        pager.isScrollEnabled = !candidatesExpanded && hotEditor == nil
+        // Pages change only with the mode button; a swipe started on the keys
+        // used to flip pages by accident (Jeremy, 2026-12-07).
+        pager.isScrollEnabled = false
         for (index, delta) in [1, 0, 1].enumerated() {
             let pageMode = self.pageMode(offset: delta)
             let page = UIStackView(); page.axis = .vertical; page.spacing = Self.rowGap
@@ -415,7 +429,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             if pageMode == .voice { renderVoice(content: page) } else { renderLetters(content: page) }
             pageStrip.addArrangedSubview(page)
         }
-        modeSelector?.selectedSegmentIndex = mode.rawValue
+        updateModeButton()
         view.layoutIfNeeded(); layoutPages(center: true)
         centeringPages = false; updateCandidates(); updateVoice()
         if appeared && (mode == .voice || readinessTimer == nil) { startVoiceReadiness() }
@@ -425,24 +439,27 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         brand.numberOfLines = 1; brand.lineBreakMode = .byTruncatingTail
         brand.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         brand.accessibilityIdentifier = "keyboard-brand"
+        // The SayKey mark is also the English polish key: select English
+        // (or leave the cursor after it) and tap to fix grammar and wording.
+        brand.isUserInteractionEnabled = true
+        brand.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(brandTapped)))
+        brand.accessibilityTraits = .button
+        brand.accessibilityHint = "选中英文后点一下，检查语法并润色"
         brandLabel = brand
-        // Two pages: letters (pinyin or English) and voice.
-        let selector = UISegmentedControl(items: ["", ""])
-        for (index, page) in [("keyboard", "键盘"), ("waveform", "语音")].enumerated() {
-            let image = UIImage(systemName: page.0); image?.accessibilityLabel = page.1
-            selector.setImage(image, forSegmentAt: index)
+        // Two pages: letters (pinyin or English) and voice. One button shows
+        // only the page it switches to: a waveform on the letter pages, a
+        // keyboard on the voice page.
+        let selector = Lab.button("", symbol: "waveform") { [weak self] in
+            guard let self = self else { return }
+            self.changeMode(self.mode == .voice ? .letters : .voice)
         }
-        selector.backgroundColor = UIColor(white: 0.13, alpha: 1)
-        selector.selectedSegmentTintColor = UIColor(white: 0.28, alpha: 1)
-        selector.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
-        selector.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .selected)
-        selector.selectedSegmentIndex = mode.rawValue
-        modeSelector = selector
+        selector.configuration?.contentInsets = .zero
+        selector.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        selector.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        selector.heightAnchor.constraint(equalToConstant: 30).isActive = true
         selector.accessibilityIdentifier = "keyboard-mode-selector"
-        selector.addAction(UIAction { [weak self, weak selector] _ in
-            self?.changeMode(Mode(rawValue: selector?.selectedSegmentIndex ?? 0) ?? .voice)
-        }, for: .valueChanged)
-        selector.widthAnchor.constraint(equalToConstant: 88).isActive = true
+        modeButton = selector
+        updateModeButton()
         // Small and only shown when there is something to undo, so it never
         // looks like the auto-newline key on the voice page.
         var undoConfig = UIButton.Configuration.tinted()
@@ -553,7 +570,20 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
                 item.trailingAnchor.constraint(equalTo: stripContent.trailingAnchor)
             ])
         }
-        let strip = row([stripContent], equal: false)
+        // Right under the hide button: iOS gives the password managers'
+        // AutoFill only to Apple's keyboard, so this switches to it (tap)
+        // or lists the keyboards (hold), where the key icon and the saved
+        // passwords appear.
+        let passwords = Lab.button("", symbol: "key.fill") {}
+        passwords.configuration?.contentInsets = .zero
+        passwords.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        passwords.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        passwords.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        passwords.accessibilityIdentifier = "keyboard-passwords"
+        passwords.accessibilityLabel = "密码"
+        passwords.accessibilityHint = "切换到系统键盘以使用密码管理器自动填充，按住可选择键盘"
+        passwordKey = passwords
+        let strip = row([stripContent, passwords], equal: false)
         strip.accessibilityIdentifier = "keyboard-strip"
         // Below the header's priority: when the host squeezes the keyboard,
         // the strip gives up its room before any key does.
@@ -1117,7 +1147,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
     /// page's button, and on the letter pages the brand slot doubles as the
     /// voice status line while something is happening.
     private func updateHeader() {
-        let active = voiceID != nil || voiceBusy || voiceState != "idle"
+        let active = voiceID != nil || voiceBusy || voiceState != "idle" || polishRequest != nil
         let fresh = Date().timeIntervalSince(voiceMessageAt) < 5
         let showStatus = mode != .voice && hotEditor == nil && (active || fresh)
         let showDraft = showStatus && draftPlacement == .hint && !voiceDraft.isEmpty
@@ -1127,8 +1157,9 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             brand.font = showStatus ? UIFont.systemFont(ofSize: 12) : UIFont.boldSystemFont(ofSize: 19)
             brand.textColor = showStatus && !showDraft ? Lab.muted : UIColor.white
             brand.lineBreakMode = showDraft ? .byTruncatingHead : .byTruncatingTail
-            // The undo capsule takes the brand's place while it is offered.
-            brand.isHidden = !showStatus && undoButton?.isHidden == false
+            // The brand is also the English polish key, so it stays next to
+            // the undo capsule (truncated if the bar is narrow).
+            brand.isHidden = false
         }
         if showStatus && !active && statusClearStamp != voiceMessageAt {
             let stamp = voiceMessageAt; statusClearStamp = stamp
@@ -1168,7 +1199,63 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             voiceUndo.clear(); voiceMessage = "光标已移动或换了输入框，无法撤回。"; updateVoice(); return
         }
         for _ in 0..<count { proxy.deleteBackward() }
-        voiceUndo.clear(); voiceMessage = "已撤回上一段语音"; updateVoice()
+        let original = voiceUndo.replaced
+        if let original { proxy.insertText(original) }
+        voiceUndo.clear(); voiceMessage = original == nil ? "已撤回上一段语音" : "已恢复原文"; updateVoice()
+    }
+    @objc private func brandTapped() { polishEnglish() }
+    /// Sends the selected text (or, with nothing selected, the line before
+    /// the cursor) to the home PC's local LLM for an English grammar check
+    /// and rewrite, then puts the result in its place. Undo restores it.
+    private func polishEnglish() {
+        guard polishRequest == nil, hotEditor == nil, voiceID == nil, voiceState == "idle", !voiceBusy else { return }
+        guard hasFullAccess else { voiceMessage = "请在键盘设置允许完全访问，才能润色英文。"; updateVoice(); return }
+        commitComposition()
+        let proxy = textDocumentProxy
+        let selected = proxy.selectedText ?? ""
+        let replacesSelection = !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let source: String
+        if replacesSelection { source = selected } else {
+            let before = proxy.documentContextBeforeInput ?? ""
+            source = before.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last.map(String.init) ?? ""
+        }
+        guard source.unicodeScalars.contains(where: { $0.isASCII && CharacterSet.letters.contains($0) }) else {
+            voiceMessage = "先选中要润色的英文，再点 SayKey"; updateVoice(); return
+        }
+        guard source.count <= 2000 else { voiceMessage = "一次最多润色 2000 个字符"; updateVoice(); return }
+        let documentID = proxy.documentIdentifier
+        let request = UUID(); polishRequest = request
+        voiceMessage = "正在润色英文…"; updateVoice()
+        BridgeClient.call(pairing: bridgePairing, path: "/v1/text/polish-en", value: ["text": source],
+                          timeout: 45) { [weak self] result in
+            guard let self = self, self.polishRequest == request else { return }
+            self.polishRequest = nil
+            switch result {
+            case .failure(let error):
+                self.voiceMessage = "润色失败：\(error.localizedDescription)"
+            case .success(let reply):
+                guard let text = reply.text, !text.isEmpty else { self.voiceMessage = "润色失败：电脑没有返回结果"; break }
+                let proxy = self.textDocumentProxy
+                guard proxy.documentIdentifier == documentID, self.composition.isEmpty else {
+                    self.voiceMessage = "输入框已改变，润色结果没有填入"; break
+                }
+                guard text != source else { self.voiceMessage = "英文没有需要修改的地方 ✓"; break }
+                if replacesSelection {
+                    guard proxy.selectedText == source else { self.voiceMessage = "选中的文字已改变，润色结果没有填入"; break }
+                    proxy.insertText(text)
+                } else {
+                    guard (proxy.documentContextBeforeInput ?? "").hasSuffix(source), (proxy.selectedText ?? "").isEmpty else {
+                        self.voiceMessage = "光标已移动，润色结果没有填入"; break
+                    }
+                    for _ in 0..<source.count { proxy.deleteBackward() }
+                    proxy.insertText(text)
+                }
+                self.voiceUndo.record(text, documentID: documentID, replacing: source)
+                self.scheduleSuggestions()
+                self.voiceMessage = "已润色 · 不满意可点上方撤回"
+            }
+            self.updateVoice()
+        }
     }
     /// Put the newest draft into the text field as marked text: underlined,
     /// cursor after it, and replaced as a whole by the next draft or the result.
@@ -1686,7 +1773,9 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         candidatesExpanded = expanded && isPinyin && !composition.isEmpty
         candidateGrid.isHidden = !candidatesExpanded
         pageStrip.isHidden = candidatesExpanded
-        pager.isScrollEnabled = !candidatesExpanded && hotEditor == nil
+        // Pages change only with the mode button; a swipe started on the keys
+        // used to flip pages by accident (Jeremy, 2026-12-07).
+        pager.isScrollEnabled = false
         pager.accessibilityElementsHidden = candidatesExpanded
         expandCandidatesButton?.configuration?.image = UIImage(systemName: candidatesExpanded ? "chevron.up" : "chevron.down")
         expandCandidatesButton?.accessibilityLabel = candidatesExpanded ? "收起候选词" : "展开全部候选词"
@@ -1840,7 +1929,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         bar.heightAnchor.constraint(equalToConstant: 32).isActive = true; hotEditorBar = bar
         content.insertArrangedSubview(bar, at: 0); content.insertArrangedSubview(editor, at: 1)
         mode = .letters; chinese = true; shiftState = .off; symbols = false
-        modeSelector?.setEnabled(false, forSegmentAt: Mode.voice.rawValue)
+        updateModeButton()
         updatePreferredHeight(); render()
         editor.scrollRangeToVisible(editor.selectedRange)
     }
@@ -1892,7 +1981,7 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
         hotSaving = saving
         hotSaveButton?.isEnabled = !saving; hotCancelButton?.isEnabled = !saving; hotAddButton?.isEnabled = !saving
         hotEditor?.isUserInteractionEnabled = !saving
-        pager.isUserInteractionEnabled = !saving; modeSelector?.isEnabled = !saving
+        pager.isUserInteractionEnabled = !saving; updateModeButton()
     }
     private func closeHotwordEditor(saved: Bool) {
         guard !hotSaving else { return }
@@ -1902,7 +1991,6 @@ final class KeyboardViewController: UIInputViewController, UIScrollViewDelegate 
             content.removeArrangedSubview(item); item.removeFromSuperview()
         }
         hotEditor = nil; hotEditorBar = nil; hotEditorStatus = nil; hotAppendBase = nil
-        modeSelector?.setEnabled(true, forSegmentAt: Mode.voice.rawValue)
         mode = .voice; shiftState = .off; symbols = false
         if saved { voiceMessage = "热词已保存 · 点击开始录音" }
         updatePreferredHeight(); render()

@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cleanup import Cleaner
 from engine import DemoEngine
-from polish import PolishConfig, Polisher, parse
+from polish import PolishConfig, Polisher, PolishUnavailable, parse
 
 
 class PolishTests(unittest.TestCase):
@@ -137,6 +137,36 @@ class PolishTests(unittest.TestCase):
             path.write_text('enabled = off\n', encoding='utf-8')
             os.utime(path, ns=(1, 1))
             self.assertEqual(engine.correct('嗯，卡普斯赖特今天下午开会讨论方案').text, 'CapsWriter今天下午开会讨论方案')
+
+
+    def test_english_polish_rewrites_and_keeps_surrounding_space(self):
+        seen = []
+
+        def transport(url, payload, timeout):
+            seen.append((payload, timeout))
+            return {'response': '<think>x</think>He goes to school every day.'}
+
+        polisher = Polisher(transport=transport, log_stream=io.StringIO())
+        self.assertEqual(polisher.polish_english(' he go to school everyday \n'), ' He goes to school every day. \n')
+        payload, timeout = seen[0]
+        self.assertIn('English', payload['system'])
+        self.assertGreaterEqual(timeout, 15.0)
+        # Short text is not skipped and no cooldown applies.
+        self.assertEqual(polisher.polish_english('hi'), 'He goes to school every day.')
+
+    def test_english_polish_failure_is_reported(self):
+        def broken(url, payload, timeout):
+            raise URLError('down')
+
+        polisher = Polisher(transport=broken, log_stream=io.StringIO())
+        with self.assertRaises(PolishUnavailable):
+            polisher.polish_english('he go to school')
+
+        def runaway(url, payload, timeout):
+            return {'response': 'x' * 500}
+
+        with self.assertRaises(PolishUnavailable):
+            Polisher(transport=runaway, log_stream=io.StringIO()).polish_english('he go')
 
 
 if __name__ == '__main__':

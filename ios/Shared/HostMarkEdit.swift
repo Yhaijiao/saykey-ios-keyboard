@@ -20,9 +20,17 @@ enum HostMarkEdit: Equatable {
         if marked.isEmpty { return text.isEmpty ? [] : [.insert(text)] }
         if text.isEmpty { return remove(marked) }
         // A line break inside marked text is not handled alike by every host
-        // (a voice result may end with one); insert such text as usual.
-        if text.contains(where: \.isNewline) { return remove(marked) + [.insert(text)] }
-        return [.setMarked(text), .unmark]
+        // (a voice result ends with one when auto-newline is on). Mark only
+        // the text before the first line break, then insert the rest as
+        // usual. Never delete the draft by count: with auto-newline on, the
+        // second sentence's deletes ate the end of the first sentence on
+        // iOS 27 hosts (Jeremy, 2026-12-07).
+        guard let firstBreak = text.firstIndex(where: \.isNewline) else {
+            return [.setMarked(text), .unmark]
+        }
+        let head = String(text[..<firstBreak]), rest = String(text[firstBreak...])
+        if head.isEmpty { return remove(marked) + [.insert(text)] }
+        return [.setMarked(head), .unmark, .insert(rest)]
     }
 
     /// Turns `old` (plain text right before the cursor) into `new`, keeping
