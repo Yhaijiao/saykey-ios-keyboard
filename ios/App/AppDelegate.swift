@@ -316,9 +316,22 @@ final class LabViewController: UIViewController, UITextViewDelegate {
                 }
                 return
             }
+            // The microphone session could not start (service unreachable,
+            // recognition service not running, microphone denied...). Going
+            // back would only leave a keyboard that cannot record, so stop
+            // here and show why instead of "trying to return" forever.
+            if state == .active, !voice.active, !voice.starting {
+                let reason = voiceStatus.text ?? ""
+                showNotice("语音会话没能开启，所以没有自动返回 · \(reason)", seconds: 30)
+                return
+            }
+            // Connecting to the service (or preparing on-device speech) can
+            // take longer than the ~10 s of attempts; keep waiting for it, up
+            // to 45 s in total, so the return still happens once it is up.
+            let stillStarting = voice.starting && Date().timeIntervalSince(requestedAt) < 45
             if attempts == 75 || attempts == 1 {
                 let diag = HostAppReturn.shared.diagnosticSummary(reported: reported, probe: keyboardProbe)
-                var source = found.map { "检测到来源：\(HostAppReturn.displayName($0))，正在尝试返回" } ?? "未认出来源 \(diag)"
+                var source = found.map { "检测到来源：\(HostAppReturn.displayName($0))" } ?? "未认出来源 \(diag)"
                 if found == nil, attempts == 1 {
                     // Let the user paste the keyboard state layout back to us.
                     UIPasteboard.general.string = HostAppReturn.shared.stateDumpText
@@ -326,11 +339,12 @@ final class LabViewController: UIViewController, UITextViewDelegate {
                 }
                 showNotice(voice.active
                     ? "已续上 · \(source) · 点左上角◀返回"
-                    : "语音会话还没开启 · \(source)")
+                    : "正在开启语音会话，开好后自动返回 · \(source)", seconds: 45)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.returnWhenSessionIsUp(reported: reported, requestedAt: requestedAt,
-                                            attempts: attempts - 1, sawActive: nowActive, token: token)
+                                            attempts: stillStarting ? max(attempts, 2) : attempts - 1,
+                                            sawActive: nowActive, token: token)
             }
             return
         }
