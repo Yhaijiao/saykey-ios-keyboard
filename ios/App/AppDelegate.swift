@@ -568,6 +568,12 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         let expiry = values.first(where: { $0.name == "expires" })?.value
         if let expiry, Double(expiry) == nil { return }
         guard let pairing = BridgePairing(address: endpoint.normalizedAddress, token: t, expires: expiry.flatMap { Double($0) }) else { return }
+        // AWS setup links also carry the power switch; they always pair the AWS slot.
+        let power = AWSPowerSwitch(url: values.first(where: { $0.name == "power_url" })?.value ?? "",
+                                   token: values.first(where: { $0.name == "power_token" })?.value ?? "")
+        if let power {
+            offerAWSPairing(pairing, power: power); return
+        }
         let target = profiles?.selected
         let alert = UIAlertController(title: "配对\(target?.title ?? "识别服务")", message: "服务器：\(pairing.address)\n请确认这是你自己的服务器。", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -578,6 +584,23 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         })
         present(alert, animated: true)
     }
+    private func offerAWSPairing(_ pairing: BridgePairing, power: AWSPowerSwitch) {
+        let alert = UIAlertController(title: "配对 AWS 云端", message: "服务器：\(pairing.address)\n同时保存 AWS 开机开关。请确认这是你自己的服务器。", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+            guard let self, var next = self.profiles else { return }
+            next[.aws] = pairing
+            next.awsPower = power
+            do { try BridgePairingStore.save(next) } catch { self.status.text = error.localizedDescription; return }
+            self.profiles = next
+            self.powerURL.text = power.url; self.powerToken.text = power.token
+            if next.selected == .aws { self.showPairing(pairing) }
+            self.status.text = "AWS 云端已配对，开机开关已保存。"
+            self.sendPower("status")
+        })
+        present(alert, animated: true)
+    }
+
     private func connect(correct: Bool) {
         guard let pairing = savePairing() else { return }
         checkConnection(pairing, correct: correct)
