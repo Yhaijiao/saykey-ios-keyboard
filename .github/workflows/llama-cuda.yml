@@ -70,3 +70,33 @@ jobs:
             llama-*.sha256
             llama-commit.txt
           retention-days: 90
+
+  # Put the archive on the public release-only repository so the EC2 instance
+  # can download it without GitHub credentials. setup_gpu.sh pins its SHA-256.
+  # Contents: llama.cpp (MIT) plus NVIDIA's redistributable CUDA runtime libs.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+      RELEASES_REPO: Yhaijiao/saykey-releases
+      TAG: aws-gpu-libs
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: llama-b10621-cuda12.6-sm75
+          path: dist
+      - name: Upload to saykey-releases
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "RELEASES_TOKEN missing; skipping upload"; exit 0; fi
+          cd dist
+          sha256sum -c llama-*.sha256
+          NOTES="AWS GPU 识别服务器用的 llama.cpp b10621（CUDA 12.6，T4 sm_75）。
+          SHA-256：$(cut -d' ' -f1 llama-*.sha256)
+          llama.cpp 提交：$(cat llama-commit.txt)"
+          if ! gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$RELEASES_REPO" --title "AWS GPU 识别库" --notes "$NOTES"
+          fi
+          gh release upload "$TAG" llama-*.tar.gz llama-*.sha256 --repo "$RELEASES_REPO" --clobber
+          gh release edit "$TAG" --repo "$RELEASES_REPO" --notes "$NOTES"
