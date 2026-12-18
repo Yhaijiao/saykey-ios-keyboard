@@ -21,6 +21,8 @@ install -d -m 0755 "$BASE" "$BASE/app"
 rm -rf "$BASE/app/bridge" "$BASE/app/cloud"
 cp -r "$UPLOAD/app/bridge" "$UPLOAD/app/cloud" "$BASE/app/"
 chown -R root:root "$BASE/app"
+# scp from Windows creates 0700 folders; the capswriter service user must read the code.
+chmod -R a+rX "$BASE/app"
 install -d -m 0700 "$BASE/private"
 if [[ ! -f "$BASE/private/desktop/private-manifest.json" ]]; then
   python3 -B "$BASE/app/cloud/unpack_private.py" --archive "$UPLOAD/private-export.tar.gz" --destination "$BASE/private/desktop"
@@ -41,6 +43,8 @@ systemctl daemon-reload
 systemctl enable --now capswriter-idle-stop.timer
 
 echo '== 3/6 GPU libraries'
+# libggml-cuda links libnccl.so.2, which the CUDA build archive does not bundle.
+DEBIAN_FRONTEND=noninteractive apt-get install -y -q libnccl2
 install -d -m 0700 "$BASE/private/state"
 ARCHIVE="$BASE/private/state/llama-cuda.tar.gz"
 curl -fsSL -o "$ARCHIVE" "$LIB_URL"
