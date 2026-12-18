@@ -43,7 +43,10 @@ jobs:
             "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs"
       - name: Build
-        run: cmake --build build -j "$(nproc)"
+        # Only the shared libraries the Python binding loads. The combined
+        # `llama` CLI app in b10621 links against server/cli impl libraries
+        # that LLAMA_BUILD_SERVER=OFF never builds, so building "all" fails.
+        run: cmake --build build -j "$(nproc)" --target llama ggml ggml-base ggml-cpu ggml-cuda
       - name: Package
         run: |
           mkdir -p out/llama-$LLAMA_TAG-cuda12.6-sm75
