@@ -1,0 +1,102 @@
+name: llama.cpp CUDA (T4) build
+
+# Builds the same pinned llama.cpp release the CPU path uses (b10621) with
+# CUDA for the AWS g4dn T4 (compute capability 7.5). Upstream publishes no
+# Linux CUDA archive for this tag, so we build it once here and attach the
+# shared libraries plus a SHA-256 as an Actions artifact.
+on:
+  push:
+    paths: ['.github/workflows/llama-cuda.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    env:
+      LLAMA_TAG: b10621
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git cmake ninja-build ca-certificates
+      - name: Fetch llama.cpp
+        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git src
+      - name: Configure
+        run: |
+          # No GPU driver on the runner: link the tools against the CUDA driver stub.
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs"
+      - name: Build
+        # Only the shared libraries the Python binding loads. The combined
+        # `llama` CLI app in b10621 links against server/cli impl libraries
+        # that LLAMA_BUILD_SERVER=OFF never builds, so building "all" fails.
+        run: cmake --build build -j "$(nproc)" --target llama ggml ggml-base ggml-cpu ggml-cuda
+      - name: Package
+        run: |
+          mkdir -p out/llama-$LLAMA_TAG-cuda12.6-sm75
+          find build -name '*.so*' -exec cp -P {} out/llama-$LLAMA_TAG-cuda12.6-sm75/ \;
+          # Bundle the CUDA 12 runtime libs so the AMI's own CUDA version does not matter.
+          for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
+            cp -L /usr/local/cuda/lib64/$lib out/llama-$LLAMA_TAG-cuda12.6-sm75/
+          done
+          ls -la out/llama-$LLAMA_TAG-cuda12.6-sm75
+          for lib in libllama.so libggml.so libggml-base.so libggml-cuda.so; do
+            test -e out/llama-$LLAMA_TAG-cuda12.6-sm75/$lib || { echo "missing $lib"; exit 1; }
+          done
+          tar -C out -czf llama-$LLAMA_TAG-cuda12.6-sm75.tar.gz llama-$LLAMA_TAG-cuda12.6-sm75
+          sha256sum llama-$LLAMA_TAG-cuda12.6-sm75.tar.gz | tee llama-$LLAMA_TAG-cuda12.6-sm75.tar.gz.sha256
+          (cd src && git rev-parse HEAD) > llama-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-b10621-cuda12.6-sm75
+          path: |
+            llama-*.tar.gz
+            llama-*.sha256
+            llama-commit.txt
+          retention-days: 90
+
+  # Put the archive on the public release-only repository so the EC2 instance
+  # can download it without GitHub credentials. setup_gpu.sh pins its SHA-256.
+  # Contents: llama.cpp (MIT) plus NVIDIA's redistributable CUDA runtime libs.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+      RELEASES_REPO: Yhaijiao/saykey-releases
+      TAG: aws-gpu-libs
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: llama-b10621-cuda12.6-sm75
+          path: dist
+      - name: Upload to saykey-releases
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "RELEASES_TOKEN missing; skipping upload"; exit 0; fi
+          cd dist
+          sha256sum -c llama-*.sha256
+          NOTES="AWS GPU 识别服务器用的 llama.cpp b10621（CUDA 12.6，T4 sm_75）。
+          SHA-256：$(cut -d' ' -f1 llama-*.sha256)
+          llama.cpp 提交：$(cat llama-commit.txt)"
+          if ! gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$RELEASES_REPO" --title "AWS GPU 识别库" --notes "$NOTES"
+          fi
+          gh release upload "$TAG" llama-*.tar.gz llama-*.sha256 --repo "$RELEASES_REPO" --clobber
+          gh release edit "$TAG" --repo "$RELEASES_REPO" --notes "$NOTES"

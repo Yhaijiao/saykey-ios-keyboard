@@ -42,6 +42,10 @@ struct BridgePairing: Codable, Equatable {
 struct BridgeProfiles: Codable {
     var selected: BridgeTarget = .aws
     private var pairings: [BridgeTarget: BridgePairing] = [:]
+    /// Optional AWS power switch (Lambda URL + token). Absent in older saves.
+    var awsPower: AWSPowerSwitch?
+    /// Use the home computer when it answers, otherwise AWS (starting it if needed).
+    var autoFallback: Bool?
 
     init(legacy: BridgePairing? = nil) {
         guard let legacy, let endpoint = BridgeEndpoint(address: legacy.address) else { return }
