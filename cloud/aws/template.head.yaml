@@ -1,0 +1,160 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  SayKey AWS GPU recognition server. One g4dn.xlarge that is normally stopped,
+  reachable only over Tailscale (no inbound ports), with a token-protected power
+  switch for the phone and a hard cap on running time. Audio is processed in
+  memory and never stored.
+
+Parameters:
+  TailscaleAuthKey:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    Description: >-
+      One-time Tailscale auth key (admin console -> Settings -> Keys ->
+      Generate auth key; not reusable, expires in 1 day is fine).
+  InstanceType:
+    Type: String
+    Default: g4dn.xlarge
+    AllowedValues: [g4dn.xlarge, g4dn.2xlarge]
+  DiskGiB:
+    Type: Number
+    Default: 40
+    MinValue: 30
+    MaxValue: 100
+  MaxHoursOn:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 12
+    Description: The power switch stops the instance after this many hours on, whatever else happens.
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Resources:
+  # No ingress rules at all: Tailscale only makes outbound connections.
+  ServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SayKey GPU server - no inbound ports (Tailscale only)
+
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      # Browser shell (Session Manager) as a rescue path; no other AWS access.
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ServerRole]
+
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref UbuntuAmi
+      IamInstanceProfile: !Ref ServerProfile
+      SecurityGroupIds: [!GetAtt ServerSecurityGroup.GroupId]
+      InstanceInitiatedShutdownBehavior: stop
+      MetadataOptions: {HttpTokens: required}
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags:
+        - {Key: Name, Value: saykey-gpu}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # First boot only: GPU driver, Tailscale, rescue idle stop. The app
+          # itself is pushed later from the PC (cloud/aws/push-from-pc.ps1).
+          set -euxo pipefail
+          exec > /var/log/saykey-bootstrap.log 2>&1
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y ubuntu-drivers-common curl
+          ubuntu-drivers install --gpgpu
+          driver=$(dpkg-query -W -f='${!Package}\n' 'nvidia-headless-*-server' | head -n1 | sed 's/nvidia-headless-//')
+          [ -n "$driver" ] && apt-get install -y "nvidia-utils-$driver" || true
+          curl -fsSL https://tailscale.com/install.sh | sh
+          tailscale up --auth-key='${TailscaleAuthKey}' --hostname=saykey-aws --ssh
+          # Until the app is installed, power off after 60 minutes up so a
+          # forgotten first session cannot run on (the Lambda cap is the backstop).
+          cat > /etc/systemd/system/saykey-setup-guard.service <<'UNIT'
+          [Unit]
+          Description=Power off a SayKey server that was never set up
+          ConditionPathExists=!/srv/capswriter/app/cloud/idle_stop.sh
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/systemctl --no-block poweroff
+          UNIT
+          cat > /etc/systemd/system/saykey-setup-guard.timer <<'UNIT'
+          [Unit]
+          Description=Power off a SayKey server that was never set up
+          [Timer]
+          OnBootSec=60min
+          [Install]
+          WantedBy=timers.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable saykey-setup-guard.timer
+          touch /var/lib/saykey-bootstrap-done
+          reboot
+
+  PowerToken:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Bearer token the SayKey app uses for the power switch
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  PowerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: power-one-instance
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PowerToken
+
+  PowerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 15
+      MemorySize: 128
+      Role: !GetAtt PowerRole.Arn
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref Server
+          TOKEN_SECRET: !Ref PowerToken
+          MAX_HOURS: !Ref MaxHoursOn
+      Code:
+        ZipFile: |
