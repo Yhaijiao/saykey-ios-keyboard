@@ -53,6 +53,11 @@ final class LabViewController: UIViewController, UITextViewDelegate {
     private var autoStartPolicy = VoiceSessionAutoStartPolicy()
     private let voiceStatus = Theme.label("语音会话未开启 · 麦克风关闭", size: 14, color: Theme.muted)
     private let status = Theme.label("未连接识别服务 · 基本键盘输入无需联网", size: 14, color: Theme.muted)
+    private let autoFallback = UISwitch()
+    private let powerURL = UITextField()
+    private let powerToken = UITextField()
+    private let powerStatus = Theme.label("", size: 14, color: Theme.muted)
+    private var routeRequest = UUID()
     /// Short hints after the keyboard sends the user here. Floats over the
     /// page instead of using the navigation bar prompt, which made the bar
     /// taller and squeezed the top of the page.
@@ -125,7 +130,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         card.addArrangedSubview(editor)
         card.addArrangedSubview(Theme.button("清空测试区", symbol: "trash") { [weak self] in self?.editor.text = "" })
         card = Theme.section(3, "连接识别服务", in: stack)
-        card.addArrangedSubview(Theme.label("家里电脑和 AWS 各保存一份配对，键盘跟随 Lab 的选择。请在 AWS 控制台启停实例。局域网可用 HTTP，公网必须用 HTTPS。", size: 15, color: Theme.muted))
+        card.addArrangedSubview(Theme.label("家里电脑和 AWS 各保存一份配对，键盘跟随 Lab 的选择。可用下方开机开关启停 AWS。局域网可用 HTTP，公网必须用 HTTPS。", size: 15, color: Theme.muted))
         Theme.style(bridgeTarget); Theme.style(recognitionMode); Theme.style(duration)
         automaticSession.onTintColor = Theme.aquaLight
         bridgeTarget.accessibilityIdentifier = "bridge-target"
@@ -157,6 +162,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         legacyCopy.isHidden = profiles != nil || BridgePairingStore.hasUsedSharedProfiles
         card.addArrangedSubview(Theme.button("用服务规则处理测试区文字", symbol: "text.badge.checkmark") { [weak self] in self?.connect(correct: true) })
         card.addArrangedSubview(status)
+        addAWSControls(to: card)
         card = Theme.section(4, "开启语音会话", in: stack)
         card.addArrangedSubview(Theme.label("保存配对配置后，打开 Lab 自动开启 60 分钟语音会话，无需选择时长或再点开启；已有会话沿用原计时。\n开启期间麦克风持续工作，系统显示录音指示；只有键盘主动开始、停止的片段会提交识别，待机声音丢弃。\n回到输入框：点击麦克风 → 看到正在录音后说话 → 停止 → 识别完成后自动上屏。单段最长 5 分钟。", size: 15, color: Theme.muted))
         automaticSession.isOn = UserDefaults.standard.bool(forKey: "voice.autoStart")
@@ -185,7 +191,11 @@ final class LabViewController: UIViewController, UITextViewDelegate {
             let minutes = [10, 30, 60][max(0, min(2, self.duration.selectedSegmentIndex))]
             UserDefaults.standard.set(minutes, forKey: "voice.sessionMinutes")
             if self.voice.active || self.voice.starting { self.voice.stop(message: "正在重新开启语音会话…") }
-            self.voice.start(pairing: pairing, sessionMinutes: minutes)
+            guard self.profiles?.autoFallback == true else { self.voice.start(pairing: pairing, sessionMinutes: minutes); return }
+            self.routedPairing { routed in
+                guard let routed, !routed.isExpired() else { return }
+                self.voice.start(pairing: routed, sessionMinutes: minutes)
+            }
         })
         card.addArrangedSubview(Theme.button("关闭本次语音会话", symbol: "stop.circle") { [weak self] in
             guard let self = self else { return }
@@ -262,9 +272,19 @@ final class LabViewController: UIViewController, UITextViewDelegate {
     func renewFromKeyboard(returnTo bundleID: String? = nil, probe: String? = nil) {
         view.endEditing(true)
         keyboardProbe = probe
-        guard let pairing = BridgePairingStore.activePairing(), !pairing.isExpired() else {
+        guard BridgePairingStore.activePairing() != nil else {
             voiceStatus.text = "请先在下方配对识别服务，再回键盘录音。"; return
         }
+        routedPairing { [weak self] routed in
+            guard let self else { return }
+            guard let pairing = routed, !pairing.isExpired() else {
+                self.voiceStatus.text = "请先在下方配对识别服务，再回键盘录音。"; return
+            }
+            self.renewSession(pairing, returnTo: bundleID)
+        }
+    }
+
+    private func renewSession(_ pairing: BridgePairing, returnTo bundleID: String?) {
         autoStartPolicy.userStoppedOrStarted()
         voice.renew(pairing: pairing, minutes: VoiceSessionRenewal.minutes)
         showNotice("语音会话续到 \(VoiceSessionRenewal.minutes) 分钟 · 点左上角「◀」返回，键盘会自动录音")
@@ -388,7 +408,140 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         guard autoStartPolicy.shouldStart(enabled: automaticSession.isOn,
             configured: true, foreground: visible,
             busy: voice.active || voice.starting) else { return }
-        voice.start(pairing: pairing, sessionMinutes: 60)
+        guard profiles?.autoFallback == true else { voice.start(pairing: pairing, sessionMinutes: 60); return }
+        routedPairing { [weak self] routed in
+            guard let self, let routed, !routed.isExpired(), !self.voice.active, !self.voice.starting else { return }
+            self.voice.start(pairing: routed, sessionMinutes: 60)
+        }
+    }
+
+    // MARK: AWS power switch and auto-fallback
+
+    private func addAWSControls(to card: UIStackView) {
+        card.addArrangedSubview(Theme.label("AWS 开机开关 · 地址和密码来自 AWS 部署结果，App 里不放任何 AWS 账号密钥。", size: 15, color: Theme.muted))
+        autoFallback.onTintColor = Theme.aquaLight
+        autoFallback.isOn = profiles?.autoFallback == true
+        autoFallback.accessibilityIdentifier = "aws-auto-fallback"
+        autoFallback.addTarget(self, action: #selector(autoFallbackChanged), for: .valueChanged)
+        let row = UIStackView(arrangedSubviews: [Theme.label("家里电脑连不上时自动用 AWS", size: 16), autoFallback])
+        row.axis = .horizontal; row.spacing = 12; row.alignment = .center
+        card.addArrangedSubview(row)
+        configure(powerURL, placeholder: "开机开关地址 https://….on.aws/")
+        powerURL.keyboardType = .URL
+        configure(powerToken, placeholder: "开机开关密码")
+        powerToken.isSecureTextEntry = true
+        powerURL.text = profiles?.awsPower?.url
+        powerToken.text = profiles?.awsPower?.token
+        card.addArrangedSubview(powerURL); card.addArrangedSubview(powerToken)
+        let buttons = UIStackView(arrangedSubviews: [
+            Theme.button("开机", symbol: "power") { [weak self] in self?.sendPower("start") },
+            Theme.button("关机", symbol: "moon.zzz") { [weak self] in self?.sendPower("stop") },
+            Theme.button("状态", symbol: "info.circle") { [weak self] in self?.sendPower("status") }])
+        buttons.axis = .horizontal; buttons.spacing = 8; buttons.distribution = .fillEqually
+        card.addArrangedSubview(buttons)
+        card.addArrangedSubview(powerStatus)
+        card.addArrangedSubview(Theme.label("没人用 30 分钟会自动关机，最多连续开 4 小时；开机约 3–5 分钟后才能识别。", size: 13, color: Theme.muted))
+    }
+
+    /// Saves the typed power switch (if changed) and returns it.
+    private func savedPowerSwitch() -> AWSPowerSwitch? {
+        let url = powerURL.text ?? "", key = powerToken.text ?? ""
+        guard let power = AWSPowerSwitch(url: url, token: key) else {
+            powerStatus.text = "请填写 AWS 部署结果里的开机开关地址（https://….on.aws/）和密码。"; return nil
+        }
+        guard var next = profiles else { powerStatus.text = BridgePairingStore.StoreError.unavailable.localizedDescription; return nil }
+        if next.awsPower != power {
+            next.awsPower = power
+            do { try BridgePairingStore.save(next) } catch { powerStatus.text = error.localizedDescription; return nil }
+            profiles = next
+        }
+        return power
+    }
+
+    private func sendPower(_ action: String) {
+        view.endEditing(true)
+        guard let power = savedPowerSwitch() else { return }
+        powerStatus.text = action == "start" ? "正在开机…" : action == "stop" ? "正在关机…" : "正在查询…"
+        AWSPowerClient.send(power, action: action) { [weak self] result in
+            switch result {
+            case .success(let reply):
+                self?.powerStatus.text = "AWS · \(reply.title)" + (action == "start" && reply.state != "running" ? " · 约 3–5 分钟后可识别" : "")
+            case .failure(let error): self?.powerStatus.text = "AWS 开关 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @objc private func autoFallbackChanged() {
+        guard var next = profiles else { autoFallback.isOn = false; return }
+        next.autoFallback = autoFallback.isOn
+        do { try BridgePairingStore.save(next) } catch {
+            autoFallback.isOn = !autoFallback.isOn; status.text = error.localizedDescription; return
+        }
+        profiles = next
+        if autoFallback.isOn, next[.home] == nil || next[.aws] == nil {
+            status.text = "自动切换需要家里电脑和 AWS 都已配对。"
+        }
+    }
+
+    /// With auto-fallback on: the home computer when it answers, otherwise AWS,
+    /// switching AWS on through the power switch and waiting until it is ready.
+    private func routedPairing(_ completion: @escaping (BridgePairing?) -> Void) {
+        guard let current = profiles, current.autoFallback == true,
+              let home = current[.home], let aws = current[.aws] else {
+            completion(BridgePairingStore.activePairing()); return
+        }
+        let request = UUID(); routeRequest = request
+        BridgeClient.call(pairing: home, path: "/v1/status", timeout: 4) { [weak self] result in
+            guard let self, self.routeRequest == request else { return }
+            var reachable = false
+            if case .success(let reply) = result { reachable = reply.asr_ready == true && reply.voice_enabled == true }
+            let target = BridgeRoute.target(autoFallback: true, hasHome: true, hasAWS: true,
+                                            selected: current.selected, homeReachable: reachable)
+            self.select(target)
+            if target == .home { completion(home); return }
+            self.voiceStatus.text = "家里电脑连不上，改用 AWS…"
+            self.waitForAWS(aws, power: current.awsPower, request: request,
+                            deadline: Date().addingTimeInterval(420), poweredOn: false, completion: completion)
+        }
+    }
+
+    private func waitForAWS(_ aws: BridgePairing, power: AWSPowerSwitch?, request: UUID, deadline: Date,
+                            poweredOn: Bool, completion: @escaping (BridgePairing?) -> Void) {
+        BridgeClient.call(pairing: aws, path: "/v1/status", timeout: 6) { [weak self] result in
+            guard let self, self.routeRequest == request else { return }
+            if case .success(let reply) = result, reply.asr_ready == true { completion(aws); return }
+            // Without a power switch there is nothing to wait for; let the session report the error.
+            guard let power, Date() < deadline else {
+                if power != nil { self.voiceStatus.text = "AWS 等了 7 分钟还没准备好，请稍后再试。" }
+                completion(aws); return
+            }
+            let again = {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                    self.waitForAWS(aws, power: power, request: request, deadline: deadline,
+                                    poweredOn: true, completion: completion)
+                }
+            }
+            guard !poweredOn else { again(); return }
+            AWSPowerClient.send(power, action: "start") { result in
+                guard self.routeRequest == request else { return }
+                switch result {
+                case .success: self.voiceStatus.text = "AWS 正在开机（约 3–5 分钟），好了会自动开始…"
+                case .failure(let error): self.voiceStatus.text = "AWS 开机失败 · \(error.localizedDescription)"
+                }
+                self.powerStatus.text = self.voiceStatus.text
+                again()
+            }
+        }
+    }
+
+    private func select(_ target: BridgeTarget) {
+        guard var next = profiles, next.selected != target else { return }
+        next.selected = target
+        do { try BridgePairingStore.save(next) } catch { return }
+        profiles = next
+        bridgeTarget.selectedSegmentIndex = BridgeTarget.allCases.firstIndex(of: target) ?? 0
+        showPairing(next.active)
+        status.text = "已自动切换到\(target.title)"
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) { revealEditor() }

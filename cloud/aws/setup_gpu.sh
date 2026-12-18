@@ -7,7 +7,7 @@ if [[ "$EUID" -ne 0 ]]; then echo 'Run with sudo.' >&2; exit 2; fi
 UPLOAD=${SAYKEY_UPLOAD:-/home/ubuntu/saykey-upload}
 BASE=/srv/capswriter
 LIB_URL=https://github.com/Yhaijiao/saykey-releases/releases/download/aws-gpu-libs/llama-b10621-cuda12.6-sm75.tar.gz
-LIB_SHA256=${SAYKEY_LIB_SHA256:-__PINNED_AFTER_BUILD__}
+LIB_SHA256=${SAYKEY_LIB_SHA256:-5d06dcac1af617c9435e8fd61abdddcfefaf434ee7d81b4216aade0495a55fd2}
 
 nvidia-smi -L || { echo 'No NVIDIA driver yet: wait for first-boot setup and reboot to finish (see /var/log/saykey-bootstrap.log).' >&2; exit 2; }
 for f in "$UPLOAD/app/cloud/install.sh" "$UPLOAD/private-export.tar.gz" \
