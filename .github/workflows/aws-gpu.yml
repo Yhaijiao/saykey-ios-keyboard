@@ -69,7 +69,7 @@ jobs:
         run: |
           ID=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
           CMD=$(aws ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript \
-            --parameters 'commands=["tail -n 40 /var/log/saykey-bootstrap.log 2>&1 | grep -v -i auth-key","ls /var/lib/saykey-bootstrap-done","nvidia-smi -L","tailscale status | head -5","systemctl is-active capswriter-asr capswriter-gateway capswriter-idle-stop.timer saykey-setup-guard.timer","uptime"]' \
+            --parameters 'commands=["tail -n 40 /var/log/saykey-bootstrap.log 2>&1 | grep -v -i auth-key","ls /var/lib/saykey-bootstrap-done","nvidia-smi -L","tailscale status | head -5","systemctl is-active capswriter-asr capswriter-gateway capswriter-idle-stop.timer saykey-setup-guard.timer","uptime","date -u","stat -c %y /srv/capswriter/private/state/last-activity"]' \
             --query Command.CommandId --output text)
           for i in $(seq 30); do
             S=$(aws ssm get-command-invocation --command-id "$CMD" --instance-id "$ID" --query Status --output text 2>/dev/null || echo Pending)
