@@ -1,1 +1,1 @@
-hotcheck
+addhot 语音桥接
