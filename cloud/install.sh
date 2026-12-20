@@ -6,8 +6,9 @@ BASE=/srv/capswriter
 if [[ ! -f "$BASE/app/cloud/runtime.py" || ! -f "$BASE/private/desktop/private-manifest.json" ]]; then
   echo 'Stage the public app and sanitized private export/models first.' >&2; exit 2
 fi
-if ! systemctl is-active --quiet capswriter-trial-stop.timer; then
-  echo 'Install the confirmed Stop-behavior trial guard before dependency setup.' >&2; exit 2
+# Either the fixed trial deadline or the AWS idle auto-stop must already guard spending.
+if ! systemctl is-active --quiet capswriter-trial-stop.timer && ! systemctl is-active --quiet capswriter-idle-stop.timer; then
+  echo 'Install the confirmed Stop-behavior trial guard (or the idle auto-stop) before dependency setup.' >&2; exit 2
 fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
@@ -20,7 +21,13 @@ python3 -m venv "$BASE/venv-asr"
 python3 -m venv "$BASE/venv-bridge"
 "$BASE/venv-asr/bin/pip" install -r "$BASE/app/cloud/requirements-asr.txt"
 "$BASE/venv-bridge/bin/pip" install -r "$BASE/app/bridge/requirements.txt"
-"$BASE/venv-asr/bin/python" -B "$BASE/app/cloud/install_native.py" --private-root "$BASE/private/desktop"
+if [[ -n "${CAPSWRITER_NATIVE_ARCHIVE:-}" ]]; then
+  # GPU build (cloud/aws/setup_gpu.sh); the hash is checked inside install_native.py.
+  "$BASE/venv-asr/bin/python" -B "$BASE/app/cloud/install_native.py" --private-root "$BASE/private/desktop" \
+    --archive "$CAPSWRITER_NATIVE_ARCHIVE" --sha256 "$CAPSWRITER_NATIVE_SHA256"
+else
+  "$BASE/venv-asr/bin/python" -B "$BASE/app/cloud/install_native.py" --private-root "$BASE/private/desktop"
+fi
 "$BASE/venv-asr/bin/python" -B "$BASE/app/cloud/preflight.py" --private-root "$BASE/private/desktop" --load-native
 if [[ ! -f "$BASE/private/bridge-token.txt" ]]; then
   "$BASE/venv-bridge/bin/python" - <<'PY'
