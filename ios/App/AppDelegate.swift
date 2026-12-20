@@ -467,12 +467,8 @@ final class LabViewController: UIViewController, UITextViewDelegate {
             guard let self, self.powerRequest == request else { return }
             switch result {
             case .success(let reply):
-                self.showPower(reply, starting: action == "start")
-                // Keep refreshing until the machine has finished starting or stopping.
-                if ["pending", "stopping"].contains(reply.state) {
-                    self.followPower(power, request: request, starting: action == "start",
-                                     deadline: Date().addingTimeInterval(600))
-                }
+                self.showPower(reply, request: request, power: power, starting: action == "start",
+                               deadline: Date().addingTimeInterval(600))
             case .failure(let error): self.powerStatus.text = "AWS 开关 · \(error.localizedDescription)"
             }
         }
@@ -480,8 +476,25 @@ final class LabViewController: UIViewController, UITextViewDelegate {
 
     private var powerRequest = UUID()
 
-    private func showPower(_ reply: AWSPowerStatus, starting: Bool) {
-        powerStatus.text = "AWS · \(reply.title)" + (starting && reply.state != "running" ? " · 约 3–5 分钟后可识别" : "")
+    /// "Running" in EC2 is not "ready to recognize": the speech service needs
+    /// another minute or two after boot. Keep refreshing until start/stop has
+    /// finished and, when running, until the recognizer answers.
+    private func showPower(_ reply: AWSPowerStatus, request: UUID, power: AWSPowerSwitch,
+                           starting: Bool, deadline: Date) {
+        guard reply.state == "running", let aws = profiles?[.aws] else {
+            powerStatus.text = "AWS · \(reply.title)" + (starting && reply.state == "pending" ? " · 约 3–5 分钟后可识别" : "")
+            if ["pending", "stopping"].contains(reply.state) {
+                followPower(power, request: request, starting: starting, deadline: deadline)
+            }
+            return
+        }
+        BridgeClient.call(pairing: aws, path: "/v1/status", timeout: 6) { [weak self] result in
+            guard let self, self.powerRequest == request else { return }
+            var ready = false
+            if case .success(let status) = result { ready = status.asr_ready == true && status.voice_enabled == true }
+            self.powerStatus.text = "AWS · \(reply.title) · " + (ready ? "可识别" : "识别服务启动中…")
+            if !ready { self.followPower(power, request: request, starting: starting, deadline: deadline) }
+        }
     }
 
     private func followPower(_ power: AWSPowerSwitch, request: UUID, starting: Bool, deadline: Date) {
@@ -492,10 +505,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
                 guard case .success(let reply) = result else {
                     self.followPower(power, request: request, starting: starting, deadline: deadline); return
                 }
-                self.showPower(reply, starting: starting)
-                if ["pending", "stopping"].contains(reply.state) {
-                    self.followPower(power, request: request, starting: starting, deadline: deadline)
-                }
+                self.showPower(reply, request: request, power: power, starting: starting, deadline: deadline)
             }
         }
     }
