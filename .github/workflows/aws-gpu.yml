@@ -108,6 +108,12 @@ jobs:
         if: env.ACTION == 'funnel'
         run: |
           ID=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+          # Funnel is configured on the running server; start it if the idle stop shut it down.
+          aws ec2 start-instances --instance-ids "$ID" >/dev/null
+          aws ec2 wait instance-running --instance-ids "$ID"
+          for i in $(seq 40); do
+            [ "$(aws ssm describe-instance-information --filters Key=InstanceIds,Values=$ID --query 'InstanceInformationList[0].PingStatus' --output text)" = Online ] && break; sleep 6
+          done
           CMD=$(aws ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript \
             --parameters 'commands=["tailscale funnel --bg 8765 2>&1","tailscale funnel status 2>&1"]' \
             --query Command.CommandId --output text)
