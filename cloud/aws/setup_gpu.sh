@@ -76,7 +76,8 @@ CAPSWRITER_NATIVE_ARCHIVE="$ARCHIVE" CAPSWRITER_NATIVE_SHA256="$LIB_SHA256" bash
 systemctl restart capswriter-asr.service capswriter-gateway.service
 
 echo '== 6/6 Tailscale HTTPS address'
-tailscale serve --bg 8765
+# Public HTTPS like the home computer (Tailscale Funnel); every request still needs the pairing token.
+tailscale funnel --bg 8765
 NAME=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 nvidia-smi --query-gpu=name,memory.used --format=csv,noheader
 echo

@@ -462,11 +462,40 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         view.endEditing(true)
         guard let power = savedPowerSwitch() else { return }
         powerStatus.text = action == "start" ? "正在开机…" : action == "stop" ? "正在关机…" : "正在查询…"
+        let request = UUID(); powerRequest = request
         AWSPowerClient.send(power, action: action) { [weak self] result in
+            guard let self, self.powerRequest == request else { return }
             switch result {
             case .success(let reply):
-                self?.powerStatus.text = "AWS · \(reply.title)" + (action == "start" && reply.state != "running" ? " · 约 3–5 分钟后可识别" : "")
-            case .failure(let error): self?.powerStatus.text = "AWS 开关 · \(error.localizedDescription)"
+                self.showPower(reply, starting: action == "start")
+                // Keep refreshing until the machine has finished starting or stopping.
+                if ["pending", "stopping"].contains(reply.state) {
+                    self.followPower(power, request: request, starting: action == "start",
+                                     deadline: Date().addingTimeInterval(600))
+                }
+            case .failure(let error): self.powerStatus.text = "AWS 开关 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private var powerRequest = UUID()
+
+    private func showPower(_ reply: AWSPowerStatus, starting: Bool) {
+        powerStatus.text = "AWS · \(reply.title)" + (starting && reply.state != "running" ? " · 约 3–5 分钟后可识别" : "")
+    }
+
+    private func followPower(_ power: AWSPowerSwitch, request: UUID, starting: Bool, deadline: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.powerRequest == request, Date() < deadline else { return }
+            AWSPowerClient.send(power, action: "status") { [weak self] result in
+                guard let self, self.powerRequest == request else { return }
+                guard case .success(let reply) = result else {
+                    self.followPower(power, request: request, starting: starting, deadline: deadline); return
+                }
+                self.showPower(reply, starting: starting)
+                if ["pending", "stopping"].contains(reply.state) {
+                    self.followPower(power, request: request, starting: starting, deadline: deadline)
+                }
             }
         }
     }
