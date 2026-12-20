@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: deploy / status / start / stop / delete / diag / fix / power-to-server / funnel
+        description: deploy / status / start / stop / delete / diag / fix / power-to-server / funnel / hotcheck
         required: true
         default: status
   push:
@@ -31,7 +31,7 @@ jobs:
         run: |
           ACTION="${{ inputs.action }}"
           [ -n "$ACTION" ] || ACTION=$(awk 'NF{print $1; exit}' cloud/aws/aws-action.txt)
-          case "$ACTION" in deploy|status|start|stop|delete|diag|fix|power-to-server|funnel) ;; *) echo "unknown action: $ACTION"; exit 1;; esac
+          case "$ACTION" in deploy|status|start|stop|delete|diag|fix|power-to-server|funnel|hotcheck) ;; *) echo "unknown action: $ACTION"; exit 1;; esac
           [ -n "$AWS_ACCESS_KEY_ID" ] || { echo "缺少 AWS_ACCESS_KEY_ID 等密钥（Settings → Secrets and variables → Actions）"; exit 1; }
           echo "ACTION=$ACTION" >> "$GITHUB_ENV"
           aws sts get-caller-identity --query Arn --output text
@@ -127,6 +127,15 @@ jobs:
             CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://saykey-aws.tail802252.ts.net/v1/status || true)
             echo "public check: HTTP $CODE"; [ "$CODE" = 401 ] && break; sleep 10
           done
+      - name: Compare hotword files (hashes and line counts only, no contents)
+        if: env.ACTION == 'hotcheck'
+        run: |
+          ID=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+          CMD=$(aws ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript \
+            --parameters 'commands=["cd /srv/capswriter/private/desktop && for f in hot*.txt auto-hotwords/*.txt; do [ -f \"$f\" ] && echo \"$(sha256sum \"$f\" | cut -c1-12) $(wc -l < \"$f\") $f\"; done; grep -c 语音桥接 hot*.txt || true"]' \
+            --query Command.CommandId --output text)
+          sleep 10
+          aws ssm get-command-invocation --command-id "$CMD" --instance-id "$ID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
       - name: Status
         if: env.ACTION != 'delete'
         run: |
