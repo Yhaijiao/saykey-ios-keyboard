@@ -136,10 +136,11 @@ jobs:
             --query Command.CommandId --output text)
           sleep 10
           aws ssm get-command-invocation --command-id "$CMD" --instance-id "$ID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
-      - name: Add one hotword to the server's hot.txt (word = second field of aws-action.txt)
+      - name: Add hotwords to the server's hot.txt (words after the action, separated by |)
         if: env.ACTION == 'addhot'
         run: |
-          WORD=$(awk 'NF{print $2; exit}' cloud/aws/aws-action.txt)
+          # Words after the action, separated by | (spaces allowed inside a word).
+          WORD=$(awk 'NF{sub(/^[^ ]+ +/, ""); print; exit}' cloud/aws/aws-action.txt)
           [ -n "$WORD" ] || { echo "no word"; exit 1; }
           ID=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
           aws ec2 start-instances --instance-ids "$ID" >/dev/null; aws ec2 wait instance-running --instance-ids "$ID"
@@ -148,13 +149,15 @@ jobs:
           done
           python3 - "$WORD" > params.json <<'PY'
           import json, sys
-          w = sys.argv[1]
+          words = [w.strip() for w in sys.argv[1].split('|') if w.strip()]
+          script = ("import json,sys;p='hot.txt';t=open(p,encoding='utf-8').read();have=set(t.splitlines());"
+                    "new=[w for w in json.loads(sys.argv[1]) if w not in have];"
+                    "new and open(p,'a',encoding='utf-8').write(('' if t.endswith(chr(10)) or not t else chr(10))+chr(10).join(new)+chr(10));"
+                    "print('added',len(new),'of',len(json.loads(sys.argv[1])))")
+          # The gateway reloads hot.txt before each recognition; no restart needed.
           print(json.dumps({"commands": [
               "cd /srv/capswriter/private/desktop",
-              "python3 -c \"import sys;p='hot.txt';w=sys.argv[1];t=open(p,encoding='utf-8').read();lines=t.splitlines();open(p,'a',encoding='utf-8').write(('' if t.endswith(chr(10)) or not t else chr(10))+w+chr(10)) if w not in lines else None\" " + json.dumps(w),
-              "grep -cxF " + json.dumps(w) + " hot.txt",
-              "systemctl restart capswriter-asr capswriter-gateway",
-              "systemctl is-active capswriter-asr capswriter-gateway"]}))
+              "python3 -c " + json.dumps(script) + " " + json.dumps(json.dumps(words, ensure_ascii=False), ensure_ascii=False)]}, ensure_ascii=False))
           PY
           CMD=$(aws ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript \
             --parameters file://params.json --query Command.CommandId --output text)

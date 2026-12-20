@@ -1,1 +1,1 @@
-diag 2
+addhot SayKey|SayKey Lab|Ollama|CapsWriter|润色引擎|天团巡检|三维资金博弈系统|Markfolio|Markfolio 阅读器
