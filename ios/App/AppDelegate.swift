@@ -58,6 +58,10 @@ final class LabViewController: UIViewController, UITextViewDelegate {
     private let powerToken = UITextField()
     private let powerStatus = Theme.label("", size: 14, color: Theme.muted)
     private var routeRequest = UUID()
+    /// True while routedPairing is checking home or waiting for AWS to boot.
+    private var routing = false
+    private var homeWatch: Timer?
+    private var homeCheckInFlight = false
     /// Short hints after the keyboard sends the user here. Floats over the
     /// page instead of using the navigation bar prompt, which made the bar
     /// taller and squeezed the top of the page.
@@ -69,6 +73,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         super.viewDidLoad()
         title = "SayKey Lab"
         UserDefaults.standard.register(defaults: ["voice.autoStart": true])
+        startHomeWatch()
         Theme.installBackground(in: view)
         // The page header shows the name, so the empty navigation bar only
         // took 44 pt at the top and clipped the page there, while the bottom
@@ -440,7 +445,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         buttons.axis = .horizontal; buttons.spacing = 8; buttons.distribution = .fillEqually
         card.addArrangedSubview(buttons)
         card.addArrangedSubview(powerStatus)
-        card.addArrangedSubview(Theme.label("没人用 30 分钟会自动关机，最多连续开 4 小时；开机约 3–5 分钟后才能识别。", size: 13, color: Theme.muted))
+        card.addArrangedSubview(Theme.label("没人用 30 分钟会自动关机，最多连续开 4 小时；开机约 3–5 分钟后才能识别。自动切到 AWS 后，家里电脑一恢复就切回并关闭 AWS。", size: 13, color: Theme.muted))
     }
 
     /// Saves the typed power switch (if changed) and returns it.
@@ -461,6 +466,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
     private func sendPower(_ action: String) {
         view.endEditing(true)
         guard let power = savedPowerSwitch() else { return }
+        if action == "stop" { AWSFallbackState.inUse = false }
         powerStatus.text = action == "start" ? "正在开机…" : action == "stop" ? "正在关机…" : "正在查询…"
         let request = UUID(); powerRequest = request
         AWSPowerClient.send(power, action: action) { [weak self] result in
@@ -530,6 +536,11 @@ final class LabViewController: UIViewController, UITextViewDelegate {
             completion(BridgePairingStore.activePairing()); return
         }
         let request = UUID(); routeRequest = request
+        routing = true
+        let finish: (BridgePairing?) -> Void = { [weak self] pairing in
+            if self?.routeRequest == request { self?.routing = false }
+            completion(pairing)
+        }
         BridgeClient.call(pairing: home, path: "/v1/status", timeout: 4) { [weak self] result in
             guard let self, self.routeRequest == request else { return }
             var reachable = false
@@ -537,10 +548,11 @@ final class LabViewController: UIViewController, UITextViewDelegate {
             let target = BridgeRoute.target(autoFallback: true, hasHome: true, hasAWS: true,
                                             selected: current.selected, homeReachable: reachable)
             self.select(target)
-            if target == .home { completion(home); return }
+            if target == .home { self.stopFallbackAWS(); finish(home); return }
+            AWSFallbackState.inUse = true
             self.voiceStatus.text = "家里电脑连不上，改用 AWS…"
             self.waitForAWS(aws, power: current.awsPower, request: request,
-                            deadline: Date().addingTimeInterval(420), poweredOn: false, completion: completion)
+                            deadline: Date().addingTimeInterval(420), poweredOn: false, completion: finish)
         }
     }
 
@@ -569,6 +581,61 @@ final class LabViewController: UIViewController, UITextViewDelegate {
                 }
                 self.powerStatus.text = self.voiceStatus.text
                 again()
+            }
+        }
+    }
+
+    // MARK: Return home from AWS
+
+    /// While auto-fallback has moved to AWS, check the home computer every
+    /// minute. Once it answers again, move back to it and switch AWS off, so
+    /// the cloud machine stops costing money right away instead of after the
+    /// 30-minute idle guard.
+    private func startHomeWatch() {
+        homeWatch?.invalidate()
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.checkHomeReturn() }
+        homeWatch = timer; RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func checkHomeReturn() {
+        guard AWSFallbackState.inUse, !routing, !homeCheckInFlight, !voice.starting,
+              let current = profiles, current.autoFallback == true, let home = current[.home] else { return }
+        // Already home but the earlier switch-off failed: try it again.
+        if current.selected == .home { stopFallbackAWS(); return }
+        guard current.selected == .aws else { return }
+        homeCheckInFlight = true
+        BridgeClient.call(pairing: home, path: "/v1/status", timeout: 4) { [weak self] result in
+            guard let self else { return }
+            self.homeCheckInFlight = false
+            guard case .success(let reply) = result, reply.asr_ready == true, reply.voice_enabled == true,
+                  !self.routing, self.profiles?.selected == .aws, self.profiles?[.home] == home else { return }
+            // A live session moves only between recordings; otherwise try again next minute.
+            if self.voice.active, !self.voice.switchPairing(to: home) { return }
+            self.select(.home)
+            self.stopFallbackAWS()
+            self.voiceStatus.text = "家里电脑已恢复，已自动切回，并在关闭 AWS。"
+        }
+    }
+
+    /// Switch AWS off if auto-fallback is what moved to it. A manual start
+    /// from the buttons above is left alone (its own guards still apply).
+    private func stopFallbackAWS() {
+        guard AWSFallbackState.inUse else { return }
+        AWSFallbackState.inUse = false
+        guard let power = profiles?.awsPower else { return }
+        let request = UUID(); powerRequest = request
+        powerStatus.text = "家里电脑已恢复 · 正在关闭 AWS…"
+        AWSPowerClient.send(power, action: "stop") { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let reply):
+                guard self.powerRequest == request else { return }
+                self.showPower(reply, request: request, power: power, starting: false,
+                               deadline: Date().addingTimeInterval(600))
+            case .failure(let error):
+                // Try again on the next check; the idle guard is the backstop.
+                AWSFallbackState.inUse = true
+                if self.powerRequest == request { self.powerStatus.text = "AWS 自动关机失败 · \(error.localizedDescription)" }
             }
         }
     }
@@ -740,6 +807,7 @@ final class LabViewController: UIViewController, UITextViewDelegate {
         }
         profiles = next
         connectionRequest = UUID()
+        AWSFallbackState.inUse = false
         voice.stop(message: "已选择\(next.selected.title)。")
         autoStartPolicy.configurationChanged()
         showPairing(next.active)
