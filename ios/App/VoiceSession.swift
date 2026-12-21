@@ -24,6 +24,7 @@ final class VoiceSession {
     private var polling = false
     private var uploading = false
     private var completingID: String?
+    private var lastSegmentDone = Date.distantPast
     private var generation = UUID()
     private var lastFrames = Date.distantPast
     private var sessionMinutes = 60
@@ -72,6 +73,29 @@ final class VoiceSession {
         }
         if starting { pendingMinutes = max(pendingMinutes, minutes); return }
         start(pairing: pairing, sessionMinutes: minutes)
+    }
+
+    /// The server this session talks to, while the microphone is on.
+    var currentPairing: BridgePairing? { active ? pairing : nil }
+
+    /// Move a live session to another server without touching the microphone
+    /// (iOS only lets the foreground app start it). Refused while a segment is
+    /// recording, preparing or uploading; the caller retries later.
+    @discardableResult
+    func switchPairing(to next: BridgePairing) -> Bool {
+        // Give the keyboard time to collect the last result from the old server.
+        guard active, !starting, !uploading, preparingID == nil,
+              Date().timeIntervalSince(lastSegmentDone) > 30 else { return false }
+        lock.lock(); let recording = segmentID != nil; lock.unlock()
+        guard !recording else { return false }
+        if pairing == next { return true }
+        let previous = pairing, previousAgent = agentID
+        BridgeClient.call(pairing: previous, path: "/v1/voice/agent",
+                          value: ["agent_id": previousAgent, "active": false]) { _ in }
+        generation = UUID(); polling = false; chunkInFlight = false
+        pairing = next; agentID = UUID().uuidString; lastSuccess = Date()
+        poll()
+        return true
     }
 
     private func extend(minutes: Int) {
@@ -461,7 +485,7 @@ final class VoiceSession {
             return
         }
         finishTimeout?.cancel(); finishTimeout = nil
-        uploading = false
+        uploading = false; lastSegmentDone = Date()
         switch result {
         case .success(let reply):
             lastSuccess = Date()

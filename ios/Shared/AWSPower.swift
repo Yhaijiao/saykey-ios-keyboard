@@ -69,6 +69,16 @@ enum AWSPowerClient {
     }
 }
 
+/// Remembers, across launches, that auto-fallback moved to AWS, so the app
+/// switches AWS off itself once the home computer answers again.
+enum AWSFallbackState {
+    private static let key = "aws.fallbackInUse"
+    static var inUse: Bool {
+        get { UserDefaults.standard.bool(forKey: key) }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 /// Which server the next voice session should use when auto-fallback is on:
 /// the home computer whenever it answers, otherwise AWS.
 enum BridgeRoute {
